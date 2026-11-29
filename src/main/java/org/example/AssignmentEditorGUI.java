@@ -45,7 +45,8 @@ public class AssignmentEditorGUI extends JFrame {
     private Set<String> unassignedExcludedRooms = new HashSet<>();
 
     // ★新規: 備考設定（部屋番号 → 備考テキスト）
-    private final Map<String, String> roomRemarksMap = new HashMap<>();
+    // ★備考共有: メイン画面の「備考設定」と同じマップを共有する（どちらで編集しても双方に反映される）
+    private final Map<String, String> roomRemarksMap = RoomRemarksStore.remarks();
 
     // ★エコ変更: 通常清掃からエコ清掃へ変更中の部屋（部屋番号 → 変更内容）。全解共通。
     private final Map<String, EcoChange> ecoChanges = new LinkedHashMap<>();
@@ -71,6 +72,62 @@ public class AssignmentEditorGUI extends JFrame {
         EcoChange(String staffName) {
             this.staffName = staffName;
         }
+    }
+
+    // ★スタッフ名変更: 元の名前 -> 表示名。
+    //   部屋割り振り設定・再最適化・解の切り替えは元の名前をキーにしているため、
+    //   内部の名前は変えずに、画面表示とExcel出力だけを表示名に差し替える。
+    private final Map<String, String> staffDisplayNames = new HashMap<>();
+
+    /** ★スタッフ名変更: 画面表示・出力用の名前を返す（変更していなければ元の名前） */
+    private String displayName(String staffName) {
+        if (staffName == null) return null;
+        return staffDisplayNames.getOrDefault(staffName, staffName);
+    }
+
+    /** ★スタッフ名変更: スタッフ選択プルダウンを表示名で描画する（選択値は元の名前のまま） */
+    private void applyStaffNameRenderer(JComboBox<String> combo) {
+        combo.setRenderer(new DefaultListCellRenderer() {
+            @Override
+            public Component getListCellRendererComponent(JList<?> list, Object value,
+                                                          int index, boolean isSelected, boolean cellHasFocus) {
+                return super.getListCellRendererComponent(list,
+                        value instanceof String ? displayName((String) value) : value,
+                        index, isSelected, cellHasFocus);
+            }
+        });
+    }
+
+    /** ★スタッフ名変更: 選択中スタッフの表示名を変更するダイアログ */
+    private void showStaffRenameDialog(String staffName) {
+        if (staffName == null || !staffDataMap.containsKey(staffName)) return;
+        String current = displayName(staffName);
+        Object input = JOptionPane.showInputDialog(this,
+                "新しいスタッフ名を入力してください\n（空欄にすると元の名前「" + staffName + "」に戻ります）",
+                "スタッフ名変更", JOptionPane.PLAIN_MESSAGE, null, null, current);
+        if (input == null) return;  // キャンセル
+        String newName = input.toString().trim();
+        if (newName.isEmpty()) newName = staffName;
+        if (newName.equals(current)) return;
+
+        // 他のスタッフと同じ名前は不可（出力時に区別できなくなるため）
+        for (String other : staffDataMap.keySet()) {
+            if (other.equals(staffName)) continue;
+            if (newName.equals(other) || newName.equals(displayName(other))) {
+                JOptionPane.showMessageDialog(this,
+                        "「" + newName + "」は他のスタッフが使用しています", "エラー",
+                        JOptionPane.WARNING_MESSAGE);
+                return;
+            }
+        }
+
+        if (newName.equals(staffName)) {
+            staffDisplayNames.remove(staffName);
+        } else {
+            staffDisplayNames.put(staffName, newName);
+        }
+        refreshTable();
+        statusLabel.setText(String.format("スタッフ名を「%s」から「%s」に変更しました", current, newName));
     }
 
     // ★追加: グループ境界の行インデックス（罫線表示用）
@@ -686,16 +743,11 @@ public class AssignmentEditorGUI extends JFrame {
 
     /**
      * ★レイトアウト: メイン画面で設定されたレイトアウト部屋の備考を自動登録する
-     * roomRemarksMapは全解共通でクリアされないため、呼び出しはコンストラクタの1回のみ。
-     * （再呼び出しすると備考設定ダイアログでユーザーが削除した備考が復活してしまう）
+     * ★備考共有: 備考はメイン画面と共有しているため、登録は RoomRemarksStore に任せる。
+     * （ユーザーが削除・書き換えた備考は、調整画面を開き直しても復活・上書きされない）
      */
     private void seedLateOutRemarks() {
-        if (processingResult != null && processingResult.cleaningDataObj != null
-                && processingResult.cleaningDataObj.lateOutRooms != null) {
-            for (Map.Entry<String, String> entry : processingResult.cleaningDataObj.lateOutRooms.entrySet()) {
-                roomRemarksMap.putIfAbsent(entry.getKey(), entry.getValue() + "以降清掃");
-            }
-        }
+        RoomRemarksStore.syncLateOutFromProperty();
     }
 
     /**
@@ -794,7 +846,29 @@ public class AssignmentEditorGUI extends JFrame {
         GroupSeparatorHtmlCellRenderer htmlRenderer = new GroupSeparatorHtmlCellRenderer(groupBoundaryRows);
 
         // ★修正: 列インデックス調整（各列にカスタムレンダラーを適用）
-        assignmentTable.getColumnModel().getColumn(0).setCellRenderer(leftRenderer);   // スタッフ名
+        // ★スタッフ名変更: モデルの値は元の名前のまま、表示だけ表示名にする
+        assignmentTable.getColumnModel().getColumn(0).setCellRenderer(
+                new GroupSeparatorCellRenderer(groupBoundaryRows, false) {
+                    @Override
+                    public Component getTableCellRendererComponent(JTable table, Object value,
+                                                                   boolean isSelected, boolean hasFocus, int row, int column) {
+                        return super.getTableCellRendererComponent(table,
+                                value instanceof String ? displayName((String) value) : value,
+                                isSelected, hasFocus, row, column);
+                    }
+                });   // スタッフ名
+        // ★スタッフ名変更: スタッフ名セルのダブルクリックで名前変更
+        assignmentTable.addMouseListener(new java.awt.event.MouseAdapter() {
+            @Override
+            public void mouseClicked(java.awt.event.MouseEvent e) {
+                if (e.getClickCount() != 2) return;
+                int row = assignmentTable.rowAtPoint(e.getPoint());
+                int col = assignmentTable.columnAtPoint(e.getPoint());
+                if (row >= 0 && col >= 0 && assignmentTable.convertColumnIndexToModel(col) == 0) {
+                    showStaffRenameDialog((String) tableModel.getValueAt(row, 0));
+                }
+            }
+        });
         assignmentTable.getColumnModel().getColumn(1).setCellRenderer(centerRenderer); // 作業者タイプ
         assignmentTable.getColumnModel().getColumn(2).setCellRenderer(centerRenderer); // リネン庫担当階
         for (int i = 3; i <= 6; i++) {
@@ -1217,6 +1291,19 @@ public class AssignmentEditorGUI extends JFrame {
         swapStaffButton.setFont(new java.awt.Font("MS Gothic", java.awt.Font.BOLD, 12));
         swapStaffButton.addActionListener(e -> showStaffSwapDialog());
         buttonPanel.add(swapStaffButton);
+        // ★スタッフ名変更ボタン
+        JButton renameStaffButton = new JButton("スタッフ名変更");
+        renameStaffButton.setFont(new java.awt.Font("MS Gothic", java.awt.Font.BOLD, 12));
+        renameStaffButton.addActionListener(e -> {
+            int selectedRow = assignmentTable.getSelectedRow();
+            if (selectedRow >= 0) {
+                showStaffRenameDialog((String) tableModel.getValueAt(selectedRow, 0));
+            } else {
+                JOptionPane.showMessageDialog(this,
+                        "スタッフを選択してください", "エラー", JOptionPane.WARNING_MESSAGE);
+            }
+        });
+        buttonPanel.add(renameStaffButton);
         // 部屋詳細編集ボタン
         JButton editRoomDetailsButton = new JButton("部屋詳細編集");
         editRoomDetailsButton.setFont(new java.awt.Font("MS Gothic", java.awt.Font.BOLD, 12));
@@ -1289,7 +1376,7 @@ public class AssignmentEditorGUI extends JFrame {
             if (staff.detailedRoomsByFloor == null) continue;
             for (List<FileProcessor.Room> rooms : staff.detailedRoomsByFloor.values()) {
                 for (FileProcessor.Room room : rooms) {
-                    roomEntries.add(new Object[]{staff.name, room});
+                    roomEntries.add(new Object[]{displayName(staff.name), room});
                 }
             }
         }
@@ -2402,7 +2489,7 @@ public class AssignmentEditorGUI extends JFrame {
                         room.building,
                         room.floor + "F",
                         original.rawRoomType != null ? original.rawRoomType : original.roomType,
-                        staffData.name,
+                        displayName(staffData.name),
                         original.isDuvetChange ? "デュベ交換日（エコにするとデュベなし）" : ""
                 });
             }
@@ -2806,6 +2893,7 @@ public class AssignmentEditorGUI extends JFrame {
         gbc.gridx = 1;
         gbc.fill = GridBagConstraints.HORIZONTAL;
         JComboBox<String> staffACombo = new JComboBox<>(staffNames);
+        applyStaffNameRenderer(staffACombo);
         mainPanel.add(staffACombo, gbc);
 
         // スタッフB
@@ -2817,6 +2905,7 @@ public class AssignmentEditorGUI extends JFrame {
         gbc.gridx = 1;
         gbc.fill = GridBagConstraints.HORIZONTAL;
         JComboBox<String> staffBCombo = new JComboBox<>(staffNames);
+        applyStaffNameRenderer(staffBCombo);
         if (staffNames.length > 1) {
             staffBCombo.setSelectedIndex(1); // 異なるスタッフを初期選択
         }
@@ -2836,7 +2925,7 @@ public class AssignmentEditorGUI extends JFrame {
             }
 
             int confirm = JOptionPane.showConfirmDialog(dialog,
-                    String.format("「%s」と「%s」の担当を入れ替えますか？", staffA, staffB),
+                    String.format("「%s」と「%s」の担当を入れ替えますか？", displayName(staffA), displayName(staffB)),
                     "確認", JOptionPane.YES_NO_OPTION);
 
             if (confirm == JOptionPane.YES_OPTION) {
@@ -2886,7 +2975,7 @@ public class AssignmentEditorGUI extends JFrame {
         staffDataMap.put(dataA.name, dataA);
         staffDataMap.put(dataB.name, dataB);
 
-        statusLabel.setText(String.format("「%s」と「%s」の名前を入れ替えました", dataA.name, dataB.name));
+        statusLabel.setText(String.format("「%s」と「%s」の名前を入れ替えました", displayName(dataA.name), displayName(dataB.name)));
     }
 
     /**
@@ -3029,7 +3118,7 @@ public class AssignmentEditorGUI extends JFrame {
         StaffData staffData = staffDataMap.get(staffName);
         if (staffData == null) return;
 
-        JDialog dialog = new JDialog(this, staffName + " - 部屋詳細編集", true);
+        JDialog dialog = new JDialog(this, displayName(staffName) + " - 部屋詳細編集", true);
         dialog.setLayout(new BorderLayout());
 
         JPanel mainPanel = new JPanel(new BorderLayout());
@@ -3037,7 +3126,7 @@ public class AssignmentEditorGUI extends JFrame {
 
         JPanel infoPanel = new JPanel(new GridLayout(2, 1));
         infoPanel.setBorder(BorderFactory.createTitledBorder("スタッフ情報"));
-        infoPanel.add(new JLabel("スタッフ: " + staffName));
+        infoPanel.add(new JLabel("スタッフ: " + displayName(staffName)));
         infoPanel.add(new JLabel("作業者タイプ: " + staffData.getWorkerTypeDisplay()));
         mainPanel.add(infoPanel, BorderLayout.NORTH);
 
@@ -3124,21 +3213,27 @@ public class AssignmentEditorGUI extends JFrame {
             return;
         }
 
-        String targetStaff = (String) JOptionPane.showInputDialog(
+        // ★スタッフ名変更: 選択肢は表示名で出し、選択結果を元の名前へ戻す（表示名は重複不可）
+        Map<String, String> nameByDisplay = new LinkedHashMap<>();
+        for (String name : staffNames) {
+            nameByDisplay.put(displayName(name), name);
+        }
+        String[] displayNames = nameByDisplay.keySet().toArray(new String[0]);
+        String targetStaff = nameByDisplay.get((String) JOptionPane.showInputDialog(
                 parentDialog,
                 "移動先のスタッフを選択してください:",
                 "部屋移動",
                 JOptionPane.QUESTION_MESSAGE,
                 null,
-                staffNames,
-                staffNames[0]
-        );
+                displayNames,
+                displayNames[0]
+        ));
 
         if (targetStaff != null) {
             moveRoomsToStaff(fromStaff, targetStaff, selectedRooms);
             parentDialog.dispose();
             statusLabel.setText(String.format("%d室を %s から %s に移動しました",
-                    selectedRooms.size(), fromStaff, targetStaff));
+                    selectedRooms.size(), displayName(fromStaff), displayName(targetStaff)));
             refreshTable();
         }
     }
@@ -3198,7 +3293,7 @@ public class AssignmentEditorGUI extends JFrame {
         // 交換元情報パネル
         JPanel infoPanel = new JPanel();
         infoPanel.setLayout(new BoxLayout(infoPanel, BoxLayout.Y_AXIS));
-        infoPanel.setBorder(BorderFactory.createTitledBorder("交換する部屋（" + staffName + "）"));
+        infoPanel.setBorder(BorderFactory.createTitledBorder("交換する部屋（" + displayName(staffName) + "）"));
         for (RoomListItem item : roomsToSwap) {
             infoPanel.add(new JLabel("  " + item.toString()));
         }
@@ -3214,7 +3309,7 @@ public class AssignmentEditorGUI extends JFrame {
                 super.getListCellRendererComponent(list, value, index, isSelected, cellHasFocus);
                 if (value instanceof RoomListItem) {
                     RoomListItem item = (RoomListItem) value;
-                    String ownerName = staffNameByItem.getOrDefault(item, "不明");
+                    String ownerName = displayName(staffNameByItem.getOrDefault(item, "不明"));
                     String typeDisplay = item.room.isEco ? item.room.roomType + "/エコ" : item.room.roomType;
                     String floorName = item.floor <= 20 ? item.floor + "階" : "別館" + (item.floor - 20) + "階";
                     setText(item.room.roomNumber + " (" + typeDisplay + ") - " + floorName + " 【" + ownerName + "】");
@@ -3647,7 +3742,7 @@ public class AssignmentEditorGUI extends JFrame {
             // 通常清掃部屋を出力
             for (FileProcessor.Room room : normalRooms) {
                 Row row = sheet.createRow(currentRow);
-                writeRoomData(row, staff.name, room);
+                writeRoomData(row, displayName(staff.name), room);
                 currentRow++;
             }
 
@@ -3658,7 +3753,7 @@ public class AssignmentEditorGUI extends JFrame {
                 }
                 for (FileProcessor.Room room : ecoRooms) {
                     Row row = sheet.createRow(currentRow);
-                    writeRoomData(row, staff.name, room);
+                    writeRoomData(row, displayName(staff.name), room);
                     currentRow++;
                 }
             }
@@ -4023,6 +4118,14 @@ public class AssignmentEditorGUI extends JFrame {
                 System.err.println("清掃報告用タイプ数式の修正に失敗しました: " + e.getMessage());
             }
 
+            // 指示書タブの担当リネン庫・大浴場清掃などの欄が、記入なしのときに「0」と表示されないようにする
+            //   万一失敗しても、清掃指示書出力（担当ブロック＋保存）は必ず継続する
+            try {
+                fixBlankZeroFormulas(workbook);
+            } catch (Exception e) {
+                System.err.println("空欄時の0表示を防ぐ数式修正に失敗しました: " + e.getMessage());
+            }
+
             // 開いたときに清掃時間・集計などの数式を再計算させる
             workbook.setForceFormulaRecalculation(true);
 
@@ -4068,7 +4171,7 @@ public class AssignmentEditorGUI extends JFrame {
                     }
                 }
             }
-            blockIndex = writeInstructionBlocks(sheet, blockIndex, staff.name, staff,
+            blockIndex = writeInstructionBlocks(sheet, blockIndex, displayName(staff.name), staff,
                     normalRooms, ecoRooms);
             if (blockIndex < 0) {
                 return;
@@ -4298,6 +4401,40 @@ public class AssignmentEditorGUI extends JFrame {
     }
 
     /**
+     * ★新規: 指示書タブの記入欄の数式を、参照先が空欄のときに空欄のまま
+     * 表示されるように修正する。対象は次の5か所。
+     *   ・担当リネン庫（在庫確認）（E33）
+     *   ・ドンディス確認拭き上げ補充担当（E30）
+     *   ・大浴場清掃（H27）
+     *   ・スポット清掃（H28）
+     *   ・連絡事項（全体）＝共通備考（O33）
+     * 原本の数式（=OFFSET(...) や =指示書作成シート!N2）は、参照先が空白だと
+     * 0 を返すため、記入なしの欄に「0」と表示される（例: リネン庫担当なしのスタッフ）。
+     * 末尾に &"" を付けて文字列化することで、空欄は空欄のまま表示される
+     * （「3F」「別2F」などの値はそのまま表示される）。
+     */
+    private void fixBlankZeroFormulas(XSSFWorkbook workbook) {
+        Sheet sheet = workbook.getSheet("指示書");
+        if (sheet == null) {
+            return;
+        }
+        // 0始まりの {行, 列}: E33, E30, H27, H28, O33
+        int[][] targets = {{32, 4}, {29, 4}, {26, 7}, {27, 7}, {32, 14}};
+        for (int[] t : targets) {
+            Row row = sheet.getRow(t[0]);
+            Cell cell = (row != null) ? row.getCell(t[1]) : null;
+            if (cell == null || cell.getCellType() != CellType.FORMULA) {
+                continue;   // 原本のレイアウトが想定と違う場合は触らない
+            }
+            String formula = cell.getCellFormula();
+            if (formula.endsWith("&\"\"")) {
+                continue;   // 修正済み
+            }
+            cell.setCellFormula(formula + "&\"\"");
+        }
+    }
+
+    /**
      * ★新規: 清掃指示書に書く部屋タイプ表記へ変換する。
      * 別館（グランドアネックス）の正式タイプを簡略表記にする。
      *   ANS→S / AND→D / ANT→T / ADT→DT（ABF・本館のタイプはそのまま）
@@ -4386,7 +4523,7 @@ public class AssignmentEditorGUI extends JFrame {
             if (sb.length() > 0) {
                 sb.append("、");
             }
-            sb.append(other.name).append("さん→").append(floorSb);
+            sb.append(displayName(other.name)).append("さん→").append(floorSb);
         }
         return sb.toString();
     }
@@ -4543,7 +4680,7 @@ public class AssignmentEditorGUI extends JFrame {
 
             // A列（index=0）の結合セル左上に名前を書き込む
             Cell nameCell = row.getCell(0, Row.MissingCellPolicy.CREATE_NULL_AS_BLANK);
-            nameCell.setCellValue(target.name);
+            nameCell.setCellValue(displayName(target.name));
 
             // 大浴場担当（NORMAL/湯抜きあり）のスタッフのみセルをピンクで塗りつぶす
             if (target.bathCleaningType != null &&
@@ -4934,6 +5071,7 @@ public class AssignmentEditorGUI extends JFrame {
         String[] staffNames = staffDataMap.keySet().toArray(new String[0]);
         Arrays.sort(staffNames);
         JComboBox<String> staffCombo = new JComboBox<>(staffNames);
+        applyStaffNameRenderer(staffCombo);
         staffCombo.setFont(new java.awt.Font("MS Gothic", java.awt.Font.PLAIN, 12));
         assignRowPanel.add(staffCombo);
 
@@ -5324,6 +5462,7 @@ public class AssignmentEditorGUI extends JFrame {
         String[] staffNames = staffDataMap.keySet().toArray(new String[0]);
         Arrays.sort(staffNames);
         JComboBox<String> staffCombo = new JComboBox<>(staffNames);
+        applyStaffNameRenderer(staffCombo);
         staffCombo.setFont(new java.awt.Font("MS Gothic", java.awt.Font.PLAIN, 12));
         bottomPanel.add(staffCombo);
 

@@ -37,6 +37,7 @@ public class RoomAssignmentApplication extends JFrame {
     private JButton pendingRoomSettingsButton;
     private JButton excludedRoomSettingsButton;  // ★残し部屋(事前設定): 残し部屋設定ボタン
     private JButton lateOutSettingsButton;  // ★レイトアウト: レイトアウト設定ボタン
+    private JButton remarksSettingsButton;  // ★備考共有: 備考設定ボタン（調整画面の備考と共有）
     private JButton processButton;
     private JButton viewResultsButton;
 
@@ -245,6 +246,13 @@ public class RoomAssignmentApplication extends JFrame {
         setTitle("ホテル清掃管理システム - 部屋数制限機能付き");
         setDefaultCloseOperation(JFrame.EXIT_ON_CLOSE);
         setLayout(new BorderLayout());
+        // ★備考共有: 調整画面で備考を変更して戻ってきた時に、備考設定ボタンの件数表示を合わせる
+        addWindowListener(new java.awt.event.WindowAdapter() {
+            @Override
+            public void windowActivated(java.awt.event.WindowEvent e) {
+                updateRemarksButton();
+            }
+        });
 
         JPanel mainPanel = new JPanel(new BorderLayout());
         JPanel filePanel = createFileSelectionPanel();
@@ -263,7 +271,7 @@ public class RoomAssignmentApplication extends JFrame {
         add(mainPanel);
 
         updateButtonStates();
-        setSize(800, 700);
+        setSize(880, 700);  // ★備考共有: 設定ボタンが5個になったため幅を広げる（800では折り返して隠れる）
         setLocationRelativeTo(null);
 
         appendLog("ホテル清掃管理システムを開始しました。");
@@ -386,6 +394,17 @@ public class RoomAssignmentApplication extends JFrame {
         lateOutSettingsButton.addActionListener(this::openLateOutSettings);
         lateOutSettingsButton.setEnabled(false);
         settingsRow.add(lateOutSettingsButton);
+
+        // ★備考共有: 備考設定ボタン（調整画面の備考設定ボタンと同系色）
+        remarksSettingsButton = new JButton("備考設定");
+        remarksSettingsButton.setFont(new Font("MS Gothic", Font.BOLD, 12));
+        remarksSettingsButton.setPreferredSize(new Dimension(150, 35));
+        remarksSettingsButton.setBackground(new Color(200, 230, 180));
+        remarksSettingsButton.setForeground(Color.BLACK);
+        remarksSettingsButton.setToolTipText("部屋ごとの備考を入力します。調整画面の「備考設定」と内容を共有します");
+        remarksSettingsButton.addActionListener(this::openRemarksSettings);
+        remarksSettingsButton.setEnabled(false);
+        settingsRow.add(remarksSettingsButton);
 
         processButton = new JButton("処理実行");
         processButton.setFont(new Font("MS Gothic", Font.BOLD, 14));
@@ -545,6 +564,10 @@ public class RoomAssignmentApplication extends JFrame {
         lateOutSettingsButton.setText("レイトアウト設定");
         lateOutSettingsButton.setBackground(new Color(147, 112, 219));
         System.clearProperty("lateOutRooms");
+
+        // ★備考共有: ファイル変更時は備考もリセット
+        RoomRemarksStore.clear();
+        updateRemarksButton();
 
         // ★未チェックイン: ファイル変更時は未チェックイン設定もリセット
         pendingRoomSettingsButton.setText("未チェックイン設定");
@@ -941,6 +964,55 @@ public class RoomAssignmentApplication extends JFrame {
         }
     }
 
+    /**
+     * ★備考共有: 備考設定ダイアログを開く。
+     * 備考は RoomRemarksStore で調整画面の「備考設定」と共有される。
+     */
+    private void openRemarksSettings(ActionEvent e) {
+        if (selectedRoomFile == null) {
+            JOptionPane.showMessageDialog(this,
+                    "部屋データファイルを先に選択してください。",
+                    "エラー", JOptionPane.ERROR_MESSAGE);
+            return;
+        }
+
+        try {
+            RoomRemarksDialog dialog = new RoomRemarksDialog(this, selectedRoomFile);
+            dialog.setVisible(true);
+
+            if (dialog.getDialogResult()) {
+                Map<String, String> remarks = new java.util.TreeMap<>(RoomRemarksStore.remarks());
+                appendLog("備考設定が完了しました:");
+                appendLog("  備考のある部屋: " + remarks.size() + "室");
+                remarks.forEach((room, remark) -> appendLog("    " + room + " → " + remark));
+            }
+            updateRemarksButton();
+
+        } catch (Exception ex) {
+            LOGGER.severe("備考設定ダイアログでエラー: " + ex.getMessage());
+            JOptionPane.showMessageDialog(this,
+                    "備考設定でエラーが発生しました: " + ex.getMessage(),
+                    "エラー", JOptionPane.ERROR_MESSAGE);
+        }
+    }
+
+    /**
+     * ★備考共有: 備考設定ボタンの表示を現在の備考件数に合わせる。
+     * 調整画面側で備考を変更した場合にも合うよう、メイン画面が前面に戻った時にも呼ぶ。
+     */
+    private void updateRemarksButton() {
+        if (remarksSettingsButton == null) return;
+        int count = RoomRemarksStore.count();
+        if (count > 0) {
+            remarksSettingsButton.setText("備考設定 (" + count + "件)");
+            remarksSettingsButton.setBackground(new Color(34, 139, 34));
+        } else {
+            remarksSettingsButton.setText("備考設定");
+            remarksSettingsButton.setBackground(new Color(200, 230, 180));
+        }
+        remarksSettingsButton.setForeground(Color.BLACK);
+    }
+
     private void selectDate(ActionEvent e) {
         Date currentDate = selectedDate != null ?
                 java.sql.Date.valueOf(selectedDate) : new Date();
@@ -1002,6 +1074,7 @@ public class RoomAssignmentApplication extends JFrame {
         processButton.setEnabled(canProcess);
         brokenRoomSettingsButton.setEnabled(selectedRoomFile != null);
         lateOutSettingsButton.setEnabled(selectedRoomFile != null);
+        remarksSettingsButton.setEnabled(selectedRoomFile != null);
         // 未チェックイン設定ボタンは常に押下可能（未選択時はクリック時にエラーダイアログで案内）
         // ★残し部屋(事前設定): 部屋データファイル選択後に有効化
         excludedRoomSettingsButton.setEnabled(selectedRoomFile != null);

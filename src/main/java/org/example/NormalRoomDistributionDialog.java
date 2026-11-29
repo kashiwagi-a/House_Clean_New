@@ -847,9 +847,11 @@ public class NormalRoomDistributionDialog extends JDialog {
 
     private void updateRowDisplay(JPanel rowPanel, StaffDistribution staff) {
         Component[] components = rowPanel.getComponents();
-        // 換算合計更新（★★★変更: 本館S/T統合により 11列グリッド内の index 10 に移動）
-        if (components.length > 10) {
-            ((JLabel)components[10]).setText(String.valueOf((int) staff.getConvertedTotal()));
+        // 換算合計更新。換算合計は常に行の最終列のため、列番号を固定せず末尾を参照する
+        //   （除外階列の追加で index 10→11 にずれ、固定番号のままだと例外でサマリー更新が止まっていた）
+        if (components.length > 0 && components[components.length - 1] instanceof JLabel) {
+            ((JLabel) components[components.length - 1])
+                    .setText(String.valueOf((int) staff.getConvertedTotal()));
         }
     }
 

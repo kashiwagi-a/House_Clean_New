@@ -10,6 +10,8 @@ import java.util.logging.Logger;
  *
  * ★修正: リネン庫担当フロアのみ部屋番号を大きい順に割り当て
  * （リネン庫担当でないフロアは通常の昇順を維持）
+ * ★別館リネン庫: 別館のリネン庫は末尾09と10の間にあるため、別館のリネン庫担当フロアは
+ *   09または10から取り始め、同じフロアの誰も端から端へ移動しない組み合わせを選ぶ
  *
  * ★★★本館ツイン統合:
  * - 本館フロアは部屋タイプ（S/T等）を区別せず、部屋番号順にそのまま割り当てる
@@ -39,6 +41,21 @@ public class RoomNumberAssigner {
     //   空 = 未設定（従来動作と完全に同一）。
     //   各フロア内でこれらの部屋を優先的に取得し、連泊救済の入れ替えでも未割り当てへ戻さない。
     private Set<String> requiredRooms = new HashSet<>();
+
+    // ★別館リネン庫: 別館のリネン庫は末尾09と10の間にある。下2桁がこの値以下なら「小さい側」。
+    private static final int ANNEX_LINEN_LOW_SIDE_MAX = 9;
+
+    // ★別館リネン庫: リネン庫担当が別館フロアでどちら側から取ったか（キー: スタッフ名#階、true=09→01側）
+    private final Map<String, Boolean> annexLinenLowSide = new HashMap<>();
+
+    // ★別館リネン庫: リネン庫担当はリネン庫からこの室数以内（間に挟む部屋数）の部屋を必ず含める
+    private static final int ANNEX_LINEN_MAX_DISTANCE = 2;
+
+    // ★別館リネン庫: リネン庫担当フロアで他スタッフ用に確保した部屋（キー: スタッフ名#階）
+    private final Map<String, List<FileProcessor.Room>> reservedRooms = new HashMap<>();
+
+    // ★別館リネン庫: 処理中の全スタッフ割り当て（同じフロアの他スタッフの取り方を試算するため）
+    private List<AdaptiveRoomOptimizer.StaffAssignment> currentAssignments = new ArrayList<>();
 
     public RoomNumberAssigner(FileProcessor.CleaningData cleaningData) {
         this.cleaningData = cleaningData;
@@ -82,6 +99,9 @@ public class RoomNumberAssigner {
         twinWarnings.clear();
         lateOutWarnings.clear();  // ★レイトアウト: 前回実行分の警告をクリア
         unassignedRooms.clear();  // ★未割り当て表示: 前回実行分をクリア
+        annexLinenLowSide.clear(); // ★別館リネン庫: 前回実行分をクリア
+        reservedRooms.clear();
+        this.currentAssignments = assignments;
 
         // ★★必須清掃: 「必ず割り振る部屋」を取得（未設定時は空セット＝従来動作）
         this.requiredRooms = AdaptiveRoomOptimizer.getRequiredCleaningRooms();
@@ -94,15 +114,31 @@ public class RoomNumberAssigner {
 
         LOGGER.info("部屋番号割り当て開始。利用可能部屋数: " + availableRooms.size());
 
-        // 各スタッフの割り当てに対して具体的な部屋を割り当て
+        // ★別館リネン庫: リネン庫担当フロアを先に確定させる（1巡目）。
+        //   他スタッフが先に昇順で取ると、別館では末尾09・10付近（リネン庫の両隣）まで
+        //   取られてしまい、リネン庫担当がリネン庫から遠い部屋になるため。
+        //   本館は「リネン庫担当=大きい順／他=小さい順」で取り合わないため、結果は従来と同じ。
+        for (AdaptiveRoomOptimizer.StaffAssignment assignment : assignments) {
+            if (!assignment.isLinenClosetCleaning || assignment.getLinenClosetFloors().isEmpty()) continue;
+            List<FileProcessor.Room> linenFloorRooms = assignRoomsToStaff(
+                    assignment, availableRooms, assignment.bathCleaningType, true);
+            result.put(assignment.staff.name, linenFloorRooms);
+            availableRooms.removeAll(linenFloorRooms);
+        }
+
+        // 各スタッフの割り当てに対して具体的な部屋を割り当て（2巡目: リネン庫担当フロア以外）
         for (AdaptiveRoomOptimizer.StaffAssignment assignment : assignments) {
             // ★修正: 大浴清掃タイプを渡す
-            List<FileProcessor.Room> assignedRooms = assignRoomsToStaff(
-                    assignment, availableRooms, assignment.bathCleaningType);
-            result.put(assignment.staff.name, assignedRooms);
+            List<FileProcessor.Room> restRooms = assignRoomsToStaff(
+                    assignment, availableRooms, assignment.bathCleaningType, false);
 
             // 割り当てた部屋を利用可能プールから削除
-            availableRooms.removeAll(assignedRooms);
+            availableRooms.removeAll(restRooms);
+
+            List<FileProcessor.Room> assignedRooms = result.computeIfAbsent(
+                    assignment.staff.name, k -> new ArrayList<>());
+            assignedRooms.addAll(restRooms);
+            sortAssignedRooms(assignment, assignedRooms);
 
             LOGGER.info(String.format("%s に %d室を割り当て。残り: %d室",
                     assignment.staff.name, assignedRooms.size(), availableRooms.size()));
@@ -139,13 +175,15 @@ public class RoomNumberAssigner {
 
     /**
      * 特定のスタッフに部屋を割り当て
+     * linenFloorsOnly=true: このスタッフのリネン庫担当フロアのみ／false: それ以外のフロアのみ
      * ★修正: リネン庫担当フロアのみ部屋番号を大きい順に割り当て
      * （リネン庫担当でないフロアは通常の昇順を維持）
      */
     private List<FileProcessor.Room> assignRoomsToStaff(
             AdaptiveRoomOptimizer.StaffAssignment assignment,
             List<FileProcessor.Room> availableRooms,
-            AdaptiveRoomOptimizer.BathCleaningType bathCleaningType) {
+            AdaptiveRoomOptimizer.BathCleaningType bathCleaningType,
+            boolean linenFloorsOnly) {
 
         List<FileProcessor.Room> assignedRooms = new ArrayList<>();
 
@@ -153,13 +191,23 @@ public class RoomNumberAssigner {
         boolean isLinenClosetStaff = assignment.isLinenClosetCleaning;
         Set<Integer> linenFloorSet = new HashSet<>(assignment.getLinenClosetFloors());
 
-        if (isLinenClosetStaff && !linenFloorSet.isEmpty()) {
+        if (linenFloorsOnly && isLinenClosetStaff && !linenFloorSet.isEmpty()) {
             LOGGER.info(String.format("%s はリネン庫清掃スタッフのため、リネン庫担当フロア(%s)の部屋番号を大きい順に割り当てます",
                     assignment.staff.name, assignment.getLinenClosetFloorsDisplay()));
         }
 
         // 階ごとに処理
         for (int floor : assignment.floors) {
+            // ★別館リネン庫: 1巡目はリネン庫担当フロアのみ、2巡目はそれ以外のフロアのみ処理する
+            if (linenFloorSet.contains(floor) != linenFloorsOnly) continue;
+
+            // ★別館リネン庫: リネン庫担当フロアの割り当て時に確保済みの部屋があればそのまま使う
+            List<FileProcessor.Room> reserved = reservedRooms.get(annexLinenKey(assignment.staff.name, floor));
+            if (!linenFloorsOnly && reserved != null) {
+                assignedRooms.addAll(reserved);
+                continue;
+            }
+
             AdaptiveRoomOptimizer.RoomAllocation allocation = assignment.roomsByFloor.get(floor);
             if (allocation == null) continue;
 
@@ -173,97 +221,42 @@ public class RoomNumberAssigner {
                 continue;
             }
 
-            // ★修正: リネン庫担当フロアのみ部屋番号を大きい順にソート
+            // ★修正: リネン庫担当フロアのみリネン庫に近い側から割り当て
             // ★★必須清掃: 必須部屋を先頭に配置する。必須部屋グループ内・非必須グループ内の
-            //   並びは従来どおり（リネン庫担当フロア=降順、それ以外=昇順）を維持するため、
-            //   必須設定が空の場合の動作は従来と完全に同一。
+            //   並びは従来どおり（本館リネン庫担当フロア=降順、それ以外=昇順）を維持する。
             //   （割り当て室数はCP-SATが決めた数のまま変わらず、どの部屋番号を取るかの優先順のみ変化）
-            if (linenFloorSet.contains(floor)) {
-                // リネン庫担当フロア: 必須部屋優先 → 部屋番号の数値部分で降順ソート（大きい順）
-                floorRooms.sort((r1, r2) -> {
-                    boolean req1 = requiredRooms.contains(r1.roomNumber);
-                    boolean req2 = requiredRooms.contains(r2.roomNumber);
-                    if (req1 != req2) return req1 ? -1 : 1;  // 必須部屋を先頭へ
-                    int num1 = extractRoomNumber(r1.roomNumber);
-                    int num2 = extractRoomNumber(r2.roomNumber);
-                    return Integer.compare(num2, num1); // 降順
-                });
-            } else {
-                // 通常スタッフ: 必須部屋優先 → 部屋番号の昇順
-                floorRooms.sort((r1, r2) -> {
-                    boolean req1 = requiredRooms.contains(r1.roomNumber);
-                    boolean req2 = requiredRooms.contains(r2.roomNumber);
-                    if (req1 != req2) return req1 ? -1 : 1;  // 必須部屋を先頭へ
-                    int num1 = extractRoomNumber(r1.roomNumber);
-                    int num2 = extractRoomNumber(r2.roomNumber);
-                    return Integer.compare(num1, num2); // 昇順
-                });
-            }
-
-            // 各部屋タイプについて割り当て（エコ部屋を除外）
-            // ★★★本館ツイン統合: 本館フロアはタイプ（S/T等）を区別せず、ソート順にそのまま取得する。
-            //   本館ツインは各フロアの最大番号のため、リネン庫担当フロア（降順）では
-            //   リネン庫担当が自然にツインを先頭で取得する。別館は従来どおりタイプ別に厳密。
+            // ★別館リネン庫: 別館のリネン庫は末尾09と10の間（フロアの中央）にあるため、
+            //   リネン庫担当は必ず09または10から取り始める。09側・10側に何室ずつ取るかは、
+            //   同じフロアの他スタッフも含めて「誰も端から端へ移動しない」組み合わせを選ぶ。
             boolean isMainFloor = "本館".equals(floorRooms.get(0).building);
-            if (isMainFloor) {
-                int normalCount = allocation.roomCounts.values().stream()
-                        .mapToInt(Integer::intValue).sum();
-                List<FileProcessor.Room> pickedRooms = new ArrayList<>();
-                int assigned = 0;
-                for (FileProcessor.Room room : floorRooms) {
-                    if (assigned >= normalCount) break;
-                    if (!room.isEco) {
-                        pickedRooms.add(room);
-                        assigned++;
-                    }
-                }
-                assignedRooms.addAll(pickedRooms);
-                floorRooms.removeAll(pickedRooms);
+            List<FileProcessor.Room> pickedRooms;
+            if (linenFloorSet.contains(floor) && !isMainFloor) {
+                pickedRooms = pickAnnexLinenRooms(assignment, floor, floorRooms, allocation, availableRooms);
+                long lowCount = pickedRooms.stream().filter(this::isAnnexLowSide).count();
+                long highCount = pickedRooms.size() - lowCount;
+                // 並び順: リネン庫から出て短い側を先に回り、戻って長い側へ
+                boolean lowFirst = lowCount > 0 && (highCount == 0 || lowCount <= highCount);
+                annexLinenLowSide.put(annexLinenKey(assignment.staff.name, floor), lowFirst);
+                LOGGER.info(String.format("  %d階(別館リネン庫): 末尾09側%d室・末尾10側%d室を割り当て",
+                        floor, lowCount, highCount));
             } else {
-                for (Map.Entry<String, Integer> entry : allocation.roomCounts.entrySet()) {
-                    String roomType = entry.getKey();
-                    int count = entry.getValue();
-
-                    // ★修正: ソート済みのfloorRoomsから順番に取得
-                    List<FileProcessor.Room> typeRooms = new ArrayList<>();
-                    int assigned = 0;
-                    for (FileProcessor.Room room : floorRooms) {
-                        if (assigned >= count) break;
-                        if (!room.isEco && mapRoomType(room.roomType).equals(roomType)) {
-                            typeRooms.add(room);
-                            assigned++;
-                        }
-                    }
-
-                    assignedRooms.addAll(typeRooms);
-                    floorRooms.removeAll(typeRooms);
-                }
+                // 本館リネン庫担当フロア: 降順（リネン庫は最大番号の隣）／通常: 昇順
+                final boolean descending = linenFloorSet.contains(floor);
+                floorRooms.sort((r1, r2) -> {
+                    boolean req1 = requiredRooms.contains(r1.roomNumber);
+                    boolean req2 = requiredRooms.contains(r2.roomNumber);
+                    if (req1 != req2) return req1 ? -1 : 1;  // 必須部屋を先頭へ
+                    int num1 = extractRoomNumber(r1.roomNumber);
+                    int num2 = extractRoomNumber(r2.roomNumber);
+                    return descending ? Integer.compare(num2, num1) : Integer.compare(num1, num2);
+                });
+                pickedRooms = pickRoomsForFloor(floorRooms, allocation, isMainFloor);
             }
 
-            // エコ部屋の割り当て（allocation.ecoRoomsの数だけ）
-            int ecoCount = allocation.ecoRooms;
-            List<FileProcessor.Room> ecoRooms = new ArrayList<>();
-            int ecoAssigned = 0;
-            for (FileProcessor.Room room : floorRooms) {
-                if (ecoAssigned >= ecoCount) break;
-                if (room.isEco) {
-                    ecoRooms.add(room);
-                    ecoAssigned++;
-                }
-            }
-
-            if (!ecoRooms.isEmpty()) {
-                // ★修正: エコ部屋もリネン庫担当フロアなら大きい順
-                if (linenFloorSet.contains(floor)) {
-                    ecoRooms.sort((r1, r2) -> {
-                        int num1 = extractRoomNumber(r1.roomNumber);
-                        int num2 = extractRoomNumber(r2.roomNumber);
-                        return Integer.compare(num2, num1); // 降順
-                    });
-                }
-                assignedRooms.addAll(ecoRooms);
-                floorRooms.removeAll(ecoRooms);
-                LOGGER.info(String.format("  %d階: エコ%d室を割り当て", floor, ecoRooms.size()));
+            assignedRooms.addAll(pickedRooms);
+            long ecoPicked = pickedRooms.stream().filter(r -> r.isEco).count();
+            if (ecoPicked > 0) {
+                LOGGER.info(String.format("  %d階: エコ%d室を割り当て", floor, ecoPicked));
             }
         }
 
@@ -289,11 +282,17 @@ public class RoomNumberAssigner {
                 // まず階で比較（昇順）
                 int floorCompare = Integer.compare(r1.floor, r2.floor);
                 if (floorCompare != 0) return floorCompare;
-                // 同じ階の場合、リネン庫担当フロアなら降順、そうでなければ昇順
+                // 同じ階の場合、リネン庫担当フロアならリネン庫に近い順、そうでなければ昇順
                 int num1 = extractRoomNumber(r1.roomNumber);
                 int num2 = extractRoomNumber(r2.roomNumber);
                 if (linenFloorSet.contains(r1.floor)) {
-                    return Integer.compare(num2, num1); // 降順
+                    if (!"本館".equals(r1.building)) {
+                        // ★別館リネン庫: リネン庫の隣から、短い側→長い側の順に並べる
+                        boolean lowSide = annexLinenLowSide.getOrDefault(
+                                annexLinenKey(assignment.staff.name, r1.floor), Boolean.TRUE);
+                        return annexLinenComparator(lowSide, false).compare(r1, r2);
+                    }
+                    return Integer.compare(num2, num1); // 本館: 降順
                 } else {
                     return Integer.compare(num1, num2); // 昇順
                 }
@@ -302,6 +301,274 @@ public class RoomNumberAssigner {
             // 通常スタッフ: 部屋番号順（昇順）
             assignedRooms.sort(Comparator.comparing(room -> room.roomNumber));
         }
+    }
+
+    // =====================================================
+    // ★別館リネン庫: 末尾09と10の境で分ける割り当て
+    // =====================================================
+
+    private String annexLinenKey(String staffName, int floor) {
+        return staffName + "#" + floor;
+    }
+
+    /** ★別館リネン庫: 部屋番号の下2桁が09以下（リネン庫より小さい側）か */
+    private boolean isAnnexLowSide(FileProcessor.Room room) {
+        return extractRoomNumber(room.roomNumber) % 100 <= ANNEX_LINEN_LOW_SIDE_MAX;
+    }
+
+    /**
+     * ★別館リネン庫: リネン庫（末尾09と10の間）から離れていく順の比較子。
+     * lowSideFirst=true : 09→01 の後に 10→大きい順
+     * lowSideFirst=false: 10→大きい順 の後に 09→01
+     * requiredFirst=true の場合は必須清掃部屋を先頭に置く（部屋の取得時のみ使用）。
+     */
+    private Comparator<FileProcessor.Room> annexLinenComparator(boolean lowSideFirst, boolean requiredFirst) {
+        return (r1, r2) -> {
+            if (requiredFirst) {
+                boolean req1 = requiredRooms.contains(r1.roomNumber);
+                boolean req2 = requiredRooms.contains(r2.roomNumber);
+                if (req1 != req2) return req1 ? -1 : 1;
+            }
+            boolean low1 = isAnnexLowSide(r1);
+            boolean low2 = isAnnexLowSide(r2);
+            if (low1 != low2) return (low1 == lowSideFirst) ? -1 : 1;
+            int num1 = extractRoomNumber(r1.roomNumber);
+            int num2 = extractRoomNumber(r2.roomNumber);
+            // 小さい側は降順（09→01）、大きい側は昇順（10→）
+            return low1 ? Integer.compare(num2, num1) : Integer.compare(num1, num2);
+        };
+    }
+
+    /** 必須清掃部屋を先頭に置いたうえでの部屋番号昇順（通常スタッフの取得順） */
+    private Comparator<FileProcessor.Room> ascendingComparator() {
+        return (r1, r2) -> {
+            boolean req1 = requiredRooms.contains(r1.roomNumber);
+            boolean req2 = requiredRooms.contains(r2.roomNumber);
+            if (req1 != req2) return req1 ? -1 : 1;
+            return Integer.compare(extractRoomNumber(r1.roomNumber), extractRoomNumber(r2.roomNumber));
+        };
+    }
+
+    /**
+     * ★別館リネン庫: 別館のリネン庫担当フロアの部屋割りを、同じフロアの全スタッフ分まとめて決める。
+     * 戻り値はリネン庫担当の部屋。他スタッフの分は reservedRooms に確保し、2巡目でそのまま使う。
+     *
+     * 試す組み合わせ（他スタッフの並び順はすべての順列を試す。5人以上は割り当てリスト順のみ）:
+     *   A. リネン庫担当が09側から k 室（09, 08, ...）、残りを10側から（10, 11, ...）取り、
+     *      他スタッフが残りを小さい番号から順に取る（k = 0〜割り当て数）
+     *   B. 全員が小さい番号から順に取る（リネン庫担当が何番目に取るかを全通り）
+     *
+     * 採用基準（上から順に優先）:
+     *   0. リネン庫担当がリネン庫から ANNEX_LINEN_MAX_DISTANCE 室以内の部屋を含むこと
+     *   1. フロア内の移動範囲（担当部屋の最小〜最大番号の幅）が最も広い人の幅が小さい
+     *   2. 全員の移動範囲の合計が小さい
+     *   3. リネン庫担当がリネン庫に近い
+     *   4. リネン庫担当が片側だけで取り切れている
+     *   5. リネン庫担当の09側が多い
+     */
+    private List<FileProcessor.Room> pickAnnexLinenRooms(
+            AdaptiveRoomOptimizer.StaffAssignment linenStaff, int floor,
+            List<FileProcessor.Room> floorRooms,
+            AdaptiveRoomOptimizer.RoomAllocation allocation,
+            List<FileProcessor.Room> availableRooms) {
+
+        List<FileProcessor.Room> lowDesc = floorRooms.stream().filter(this::isAnnexLowSide)
+                .sorted(annexLinenComparator(true, false)).collect(Collectors.toList());
+        List<FileProcessor.Room> highAsc = floorRooms.stream().filter(r -> !isAnnexLowSide(r))
+                .sorted(annexLinenComparator(false, false)).collect(Collectors.toList());
+        List<FileProcessor.Room> ascending = new ArrayList<>(floorRooms);
+        ascending.sort(ascendingComparator());
+
+        // 同じフロアを担当する他スタッフ
+        List<AdaptiveRoomOptimizer.StaffAssignment> others = new ArrayList<>();
+        for (AdaptiveRoomOptimizer.StaffAssignment other : currentAssignments) {
+            if (other == linenStaff) continue;
+            // このフロアが相手のリネン庫担当フロアでもある場合は、相手も1巡目で別に取るため対象外
+            if (other.getLinenClosetFloors().contains(floor)) continue;
+            if (other.roomsByFloor.get(floor) == null) continue;
+            // 既に確保済み（通常は発生しない）の相手は対象外
+            if (reservedRooms.containsKey(annexLinenKey(other.staff.name, floor))) continue;
+            others.add(other);
+        }
+        List<List<AdaptiveRoomOptimizer.StaffAssignment>> orders = new ArrayList<>();
+        if (others.size() <= 4) {
+            permute(others, 0, orders);
+        } else {
+            orders.add(others);
+        }
+
+        int maxK = Math.min(allocation.getTotalRooms(), lowDesc.size());
+        long[] bestScore = null;
+        List<FileProcessor.Room> bestLinenPick = null;
+        Map<String, List<FileProcessor.Room>> bestOtherPicks = null;
+
+        for (List<AdaptiveRoomOptimizer.StaffAssignment> order : orders) {
+            // 候補A: k = 0..maxK ／ 候補B: リネン庫担当が before 人の後に昇順で取る
+            for (int c = 0; c <= maxK + order.size() + 1; c++) {
+                List<FileProcessor.Room> remaining = new ArrayList<>(ascending);
+                Map<String, List<FileProcessor.Room>> otherPicks = new HashMap<>();
+                List<FileProcessor.Room> linenPick;
+                int before = 0; // リネン庫担当より先に取る他スタッフの人数
+
+                if (c <= maxK) {
+                    // 取得順: 09側の先頭c室 → 10側（昇順） → 09側の残り（降順）。必須清掃部屋は先頭へ
+                    List<FileProcessor.Room> linenOrder = new ArrayList<>(lowDesc.subList(0, c));
+                    linenOrder.addAll(highAsc);
+                    linenOrder.addAll(lowDesc.subList(c, lowDesc.size()));
+                    linenOrder.sort((r1, r2) -> Boolean.compare(
+                            requiredRooms.contains(r2.roomNumber), requiredRooms.contains(r1.roomNumber)));
+                    linenPick = pickRoomsForFloor(linenOrder, allocation, false);
+                } else {
+                    before = c - maxK - 1;
+                    for (int i = 0; i < before; i++) {
+                        AdaptiveRoomOptimizer.StaffAssignment other = order.get(i);
+                        List<FileProcessor.Room> pick = pickRoomsForFloor(
+                                remaining, other.roomsByFloor.get(floor), false);
+                        remaining.removeAll(pick);
+                        otherPicks.put(other.staff.name, pick);
+                    }
+                    linenPick = pickRoomsForFloor(remaining, allocation, false);
+                }
+                remaining.removeAll(linenPick);
+
+                for (int i = before; i < order.size(); i++) {
+                    AdaptiveRoomOptimizer.StaffAssignment other = order.get(i);
+                    List<FileProcessor.Room> pick = pickRoomsForFloor(
+                            remaining, other.roomsByFloor.get(floor), false);
+                    remaining.removeAll(pick);
+                    otherPicks.put(other.staff.name, pick);
+                }
+
+                long maxSpan = roomSpan(linenPick);
+                long sumSpan = maxSpan;
+                for (List<FileProcessor.Room> pick : otherPicks.values()) {
+                    long span = roomSpan(pick);
+                    maxSpan = Math.max(maxSpan, span);
+                    sumSpan += span;
+                }
+                long distance = Long.MAX_VALUE; // リネン庫との間にある部屋数（最も近い担当部屋）
+                for (FileProcessor.Room room : linenPick) {
+                    int idx = isAnnexLowSide(room) ? lowDesc.indexOf(room) : highAsc.indexOf(room);
+                    distance = Math.min(distance, idx);
+                }
+                long lowCount = linenPick.stream().filter(this::isAnnexLowSide).count();
+                long straddle = Math.min(lowCount, linenPick.size() - lowCount);
+                long tooFar = distance > ANNEX_LINEN_MAX_DISTANCE ? 1 : 0;
+                long[] score = {tooFar, maxSpan, sumSpan, distance, straddle, -lowCount};
+
+                if (bestScore == null || Arrays.compare(score, bestScore) < 0) {
+                    bestScore = score;
+                    bestLinenPick = linenPick;
+                    bestOtherPicks = otherPicks;
+                }
+            }
+        }
+
+        if (bestLinenPick == null) return new ArrayList<>();
+
+        // 他スタッフの分を確保（2巡目でこのフロアはこの部屋をそのまま使う）
+        for (Map.Entry<String, List<FileProcessor.Room>> entry : bestOtherPicks.entrySet()) {
+            reservedRooms.put(annexLinenKey(entry.getKey(), floor), entry.getValue());
+            // 確保した部屋は直ちにプールから外す（後続のスタッフが同じ部屋を取らないように）
+            availableRooms.removeAll(entry.getValue());
+        }
+        return bestLinenPick;
+    }
+
+    /** リストの全順列を out に追加する */
+    private <T> void permute(List<T> items, int start, List<List<T>> out) {
+        if (start >= items.size()) {
+            out.add(new ArrayList<>(items));
+            return;
+        }
+        for (int i = start; i < items.size(); i++) {
+            Collections.swap(items, start, i);
+            permute(items, start + 1, out);
+            Collections.swap(items, start, i);
+        }
+    }
+
+    /** 部屋リストの移動範囲（最小〜最大の部屋番号の幅）。空なら0。 */
+    private long roomSpan(List<FileProcessor.Room> rooms) {
+        if (rooms.isEmpty()) return 0;
+        int min = Integer.MAX_VALUE, max = Integer.MIN_VALUE;
+        for (FileProcessor.Room room : rooms) {
+            int num = extractRoomNumber(room.roomNumber);
+            min = Math.min(min, num);
+            max = Math.max(max, num);
+        }
+        return max - min;
+    }
+
+    /**
+     * ソート済みのフロア部屋リストから、割り当て数どおりに先頭から部屋を取得する。
+     * 本館はタイプ不問。別館はS・D（AND）を同枠として連続で取り、T・FDのみタイプ別に厳密。
+     * エコ部屋は別枠（allocation.ecoRooms）。引数のリストは変更しない。
+     */
+    private List<FileProcessor.Room> pickRoomsForFloor(
+            List<FileProcessor.Room> sortedFloorRooms,
+            AdaptiveRoomOptimizer.RoomAllocation allocation,
+            boolean isMainFloor) {
+
+        List<FileProcessor.Room> picked = new ArrayList<>();
+
+        // ★★★本館ツイン統合: 本館フロアはタイプ（S/T等）を区別せず、ソート順にそのまま取得する。
+        //   本館ツインは各フロアの最大番号のため、リネン庫担当フロア（降順）では
+        //   リネン庫担当が自然にツインを先頭で取得する。別館は従来どおりタイプ別に厳密。
+        if (isMainFloor) {
+            int normalCount = allocation.roomCounts.values().stream()
+                    .mapToInt(Integer::intValue).sum();
+            int assigned = 0;
+            for (FileProcessor.Room room : sortedFloorRooms) {
+                if (assigned >= normalCount) break;
+                if (!room.isEco) {
+                    picked.add(room);
+                    assigned++;
+                }
+            }
+        } else {
+            // ★AND連続化: 別館ダブル（AND→D）はシングル系（ANS/ABF/AKS→S）と同枠で扱い、
+            //   部屋番号の並びが連続するようにソート順のまま取得する（S/Dはポイントも同一）。
+            //   T（ANT/ADT）・FDは従来どおりタイプ別に厳密。
+            int sdCount = allocation.roomCounts.getOrDefault("S", 0)
+                    + allocation.roomCounts.getOrDefault("D", 0);
+            int sdAssigned = 0;
+            for (FileProcessor.Room room : sortedFloorRooms) {
+                if (sdAssigned >= sdCount) break;
+                String mapped = mapRoomType(room.roomType);
+                if (!room.isEco && ("S".equals(mapped) || "D".equals(mapped))
+                        && !picked.contains(room)) {
+                    picked.add(room);
+                    sdAssigned++;
+                }
+            }
+            for (Map.Entry<String, Integer> entry : allocation.roomCounts.entrySet()) {
+                String roomType = entry.getKey();
+                if ("S".equals(roomType) || "D".equals(roomType)) continue; // S/D統合枠で処理済み
+                int count = entry.getValue();
+                int assigned = 0;
+                for (FileProcessor.Room room : sortedFloorRooms) {
+                    if (assigned >= count) break;
+                    if (!room.isEco && mapRoomType(room.roomType).equals(roomType)
+                            && !picked.contains(room)) {
+                        picked.add(room);
+                        assigned++;
+                    }
+                }
+            }
+        }
+
+        // エコ部屋の割り当て（allocation.ecoRoomsの数だけ）
+        int ecoAssigned = 0;
+        for (FileProcessor.Room room : sortedFloorRooms) {
+            if (ecoAssigned >= allocation.ecoRooms) break;
+            if (room.isEco) {
+                picked.add(room);
+                ecoAssigned++;
+            }
+        }
+
+        return picked;
     }
 
     /**

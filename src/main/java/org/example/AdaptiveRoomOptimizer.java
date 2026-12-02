@@ -425,6 +425,117 @@ public class AdaptiveRoomOptimizer {
     //   連泊救済の入れ替えでも未割り当てへ戻さないために参照する。
     private static Set<String> requiredCleaningRooms = new HashSet<>();
 
+    // ★★除外タイプ: スタッフ名 → 割り振らない部屋タイプのキー集合（"本館:T" などの形式。
+    //   NormalRoomDistributionDialog.StaffDistribution.excludedTypeKey で作る）。
+    //   空 = 未設定（従来動作）。RoomNumberAssigner が部屋番号確定時に参照する。
+    private static Map<String, Set<String>> staffExcludedRoomTypes = new HashMap<>();
+
+    // ★★除外タイプ: 本館の階 → その階の清掃対象（通常清掃）にある禁煙/喫煙の区分（"禁煙"/"喫煙"/"電子タバコ"）。
+    //   CP-SATが「その階がすべて除外区分の階か」を判定するために参照する。
+    private static Map<Integer, Set<String>> mainFloorSmokingClasses = new HashMap<>();
+
+    /**
+     * ★★除外タイプ: スタッフごとの除外タイプと、本館各階の禁煙/喫煙の区分を設定する。
+     * rooms は清掃対象の全部屋（CleaningData.roomsToClean）。
+     */
+    public static void setStaffExcludedRoomTypes(
+            Map<String, NormalRoomDistributionDialog.StaffDistribution> distribution,
+            List<FileProcessor.Room> rooms) {
+        setStaffExcludedRoomTypes(distribution);
+        Map<Integer, Set<String>> byFloor = new HashMap<>();
+        if (rooms != null) {
+            for (FileProcessor.Room room : rooms) {
+                if (!"本館".equals(room.building) || room.rawRoomType == null) continue;
+                byFloor.computeIfAbsent(room.floor, k -> new HashSet<>())
+                        .add(PendingRoomChangeStore.smokingClass(room.rawRoomType));
+            }
+        }
+        mainFloorSmokingClasses = byFloor;
+    }
+
+    /**
+     * ★★除外タイプ: 本館の指定階の清掃対象部屋が、すべて指定の除外区分（禁煙/喫煙/電子タバコ）に入るか。
+     * 区分が不明な階は false。
+     */
+    public static boolean isMainFloorFullySmokingExcluded(int floor, Set<String> excludedKeys) {
+        Set<String> classes = mainFloorSmokingClasses.get(floor);
+        if (classes == null || classes.isEmpty() || excludedKeys == null) return false;
+        for (String cls : classes) {
+            if (!excludedKeys.contains(
+                    NormalRoomDistributionDialog.StaffDistribution.excludedTypeKey(true, cls))) return false;
+        }
+        return true;
+    }
+
+    /**
+     * ★★除外タイプ: 通常清掃割り振り設定の結果から、スタッフごとの除外タイプを設定する
+     * （null/空で従来動作に戻る）
+     */
+    public static void setStaffExcludedRoomTypes(
+            Map<String, NormalRoomDistributionDialog.StaffDistribution> distribution) {
+        Map<String, Set<String>> map = new HashMap<>();
+        if (distribution != null) {
+            for (Map.Entry<String, NormalRoomDistributionDialog.StaffDistribution> e : distribution.entrySet()) {
+                Set<String> types = e.getValue() != null ? e.getValue().excludedRoomTypes : null;
+                if (types != null && !types.isEmpty()) {
+                    map.put(e.getKey(), new HashSet<>(types));
+                }
+            }
+        }
+        staffExcludedRoomTypes = map;
+    }
+
+    /**
+     * ★★除外タイプ: スタッフごとの除外タイプを取得（未設定の場合は空マップ）
+     */
+    public static Map<String, Set<String>> getStaffExcludedRoomTypes() {
+        Map<String, Set<String>> copy = new HashMap<>();
+        staffExcludedRoomTypes.forEach((k, v) -> copy.put(k, new HashSet<>(v)));
+        return copy;
+    }
+
+    // ★★指定部屋: スタッフ名 → そのスタッフが必ず清掃する部屋（通常清掃・非ECO）。
+    //   空 = 未設定（従来動作）。CP-SATがその階の室数を確保し、RoomNumberAssigner が部屋番号確定時に参照する。
+    private static Map<String, List<FileProcessor.Room>> staffSpecifiedRooms = new HashMap<>();
+
+    /**
+     * ★★指定部屋: 通常清掃割り振り設定の結果から、スタッフごとの指定部屋を設定する。
+     * rooms は清掃対象の全部屋（CleaningData.roomsToClean）。部屋番号が一致する非ECOの部屋だけを採用する。
+     * （null/空で従来動作に戻る）
+     */
+    public static void setStaffSpecifiedRooms(
+            Map<String, NormalRoomDistributionDialog.StaffDistribution> distribution,
+            List<FileProcessor.Room> rooms) {
+        Map<String, List<FileProcessor.Room>> map = new HashMap<>();
+        if (distribution != null && rooms != null) {
+            Map<String, FileProcessor.Room> byNumber = new HashMap<>();
+            for (FileProcessor.Room room : rooms) {
+                if (!room.isEco) byNumber.put(room.roomNumber, room);
+            }
+            Set<String> used = new HashSet<>();
+            for (Map.Entry<String, NormalRoomDistributionDialog.StaffDistribution> e : distribution.entrySet()) {
+                Set<String> numbers = e.getValue() != null ? e.getValue().specifiedRooms : null;
+                if (numbers == null || numbers.isEmpty()) continue;
+                List<FileProcessor.Room> list = new ArrayList<>();
+                for (String number : numbers) {
+                    FileProcessor.Room room = byNumber.get(number);
+                    if (room != null && used.add(number)) list.add(room);
+                }
+                if (!list.isEmpty()) map.put(e.getKey(), list);
+            }
+        }
+        staffSpecifiedRooms = map;
+    }
+
+    /**
+     * ★★指定部屋: スタッフごとの指定部屋を取得（未設定の場合は空マップ）
+     */
+    public static Map<String, List<FileProcessor.Room>> getStaffSpecifiedRooms() {
+        Map<String, List<FileProcessor.Room>> copy = new HashMap<>();
+        staffSpecifiedRooms.forEach((k, v) -> copy.put(k, new ArrayList<>(v)));
+        return copy;
+    }
+
     /**
      * ★★必須清掃: 必ず割り振る部屋の部屋番号セットを設定する（null/空で従来動作に戻る）
      */

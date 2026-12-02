@@ -175,6 +175,10 @@ public class RoomAssignmentCPSATOptimizer {
     // ツイン目標制約は生成されない（各使用箇所は isMain との AND 条件のため別館には影響しない）。
     // 本館ツインの実際の割り当ては部屋番号割り振り段階（RoomNumberAssigner）で
     // 部屋番号順に自然に決まり、「1人1部屋まで」に正規化される。
+    // ★除外タイプ: 除外タイプの部屋を1室割り振るごとのペナルティ
+    //   通常室・ECOを全室埋めること（重み1000・100）を優先し、守れない場合は除外を緩める。
+    private static final int EXCLUDED_TYPE_WEIGHT = 90;
+
     private static boolean isMainTwin(String roomType) {
         return false;
     }
@@ -2047,6 +2051,128 @@ public class RoomAssignmentCPSATOptimizer {
             }
         }
 
+        // === ★追加: 指定部屋制約: スタッフごとの「必ず清掃する部屋」がある階で、その室数ぶんの通常清掃を取る（ハード） ===
+        // CP-SATは階ごとの室数だけを決めるため、ここでは指定部屋のある階に指定室数以上を確保する。
+        // どの部屋番号を取るかは部屋番号確定時（RoomNumberAssigner）に同じ階の中の入れ替えで合わせる。
+        // 本館はタイプ不問の合計、別館はシングル等（S・D同枠）とツインを分けて数える。
+        // 指定部屋は必ず清掃する部屋のため、フロア全体でも「必須清掃＋指定部屋」の室数以上を割り振る。
+        Map<String, List<FileProcessor.Room>> specifiedRoomsByStaff =
+                AdaptiveRoomOptimizer.getStaffSpecifiedRooms();
+        if (!specifiedRoomsByStaff.isEmpty()) {
+            Set<String> baseRequiredRooms = AdaptiveRoomOptimizer.getRequiredCleaningRooms();
+            for (AdaptiveRoomOptimizer.FloorInfo floor : allFloors) {
+                int extraNormal = 0;  // 必須清掃に含まれない指定部屋（シングル等。本館は全タイプ）
+                int extraTwin = 0;    // 必須清掃に含まれない指定部屋（別館ツイン）
+
+                for (AdaptiveRoomOptimizer.ExtendedStaffInfo staffInfo : staffList) {
+                    String staffName = staffInfo.staff.name;
+                    List<FileProcessor.Room> specified = specifiedRoomsByStaff.get(staffName);
+                    if (specified == null) continue;
+
+                    int needNormal = 0, needTwin = 0;
+                    for (FileProcessor.Room room : specified) {
+                        if (room.floor != floor.floorNumber) continue;
+                        boolean twin = !floor.isMainBuilding && isAnnexTwin(room.roomType);
+                        if (twin) needTwin++; else needNormal++;
+                        if (!baseRequiredRooms.contains(room.roomNumber)) {
+                            if (twin) extraTwin++; else extraNormal++;
+                        }
+                    }
+                    if (needNormal == 0 && needTwin == 0) continue;
+
+                    List<IntVar> normalVars = new ArrayList<>();
+                    for (String roomType : floor.roomCounts.keySet()) {
+                        if (!floor.isMainBuilding && isAnnexTwin(roomType)) continue;
+                        String vn = String.format("x_%s_%d_%s", staffName, floor.floorNumber, roomType);
+                        if (xVars.containsKey(vn)) normalVars.add(xVars.get(vn));
+                    }
+                    String tVarName = String.format("t_%s_%d", staffName, floor.floorNumber);
+                    IntVar twinVar = twinVars.get(tVarName);
+                    // 本館はツインもタイプ不問の合計に含める
+                    if (floor.isMainBuilding && twinVar != null) normalVars.add(twinVar);
+
+                    String floorLabel = floor.isMainBuilding
+                            ? "本館" + floor.floorNumber + "F"
+                            : "別館" + (floor.floorNumber > 20 ? floor.floorNumber - 20 : floor.floorNumber) + "F";
+                    if (needNormal > 0) {
+                        if (normalVars.isEmpty()) {
+                            LOGGER.warning(String.format("指定部屋制約: %s は%sに割り当て可能な変数がないため適用できません",
+                                    staffName, floorLabel));
+                        } else {
+                            model.addGreaterOrEqual(
+                                    LinearExpr.sum(normalVars.toArray(new IntVar[0])), needNormal);
+                            LOGGER.info(String.format("指定部屋制約: %s %s 通常清掃 ≥ %d室（ハード）",
+                                    staffName, floorLabel, needNormal));
+                        }
+                    }
+                    if (needTwin > 0) {
+                        if (twinVar == null) {
+                            LOGGER.warning(String.format("指定部屋制約: %s は%sにツインの変数がないため適用できません",
+                                    staffName, floorLabel));
+                        } else {
+                            model.addGreaterOrEqual(twinVar, needTwin);
+                            LOGGER.info(String.format("指定部屋制約: %s %s ツイン ≥ %d室（ハード）",
+                                    staffName, floorLabel, needTwin));
+                        }
+                    }
+                }
+
+                // フロア全体: 必須清掃の室数に、必須清掃に含まれない指定部屋ぶんを上乗せする
+                if (extraNormal > 0) {
+                    int base = 0;
+                    int supply = 0;
+                    if (floor.isMainBuilding) {
+                        if (requiredMainNormalByFloor != null) {
+                            base = requiredMainNormalByFloor.getOrDefault(floor.floorNumber, 0);
+                        }
+                        supply = floor.roomCounts.values().stream().mapToInt(Integer::intValue).sum();
+                    } else {
+                        Map<String, Integer> reqByType = requiredAnnexSinglesByFloorType != null
+                                ? requiredAnnexSinglesByFloorType.get(floor.floorNumber) : null;
+                        if (reqByType != null) {
+                            base = reqByType.values().stream().mapToInt(Integer::intValue).sum();
+                        }
+                        for (Map.Entry<String, Integer> en : floor.roomCounts.entrySet()) {
+                            if (!isAnnexTwin(en.getKey())) supply += en.getValue();
+                        }
+                    }
+                    List<IntVar> vars = new ArrayList<>();
+                    for (AdaptiveRoomOptimizer.ExtendedStaffInfo si : staffList) {
+                        for (String roomType : floor.roomCounts.keySet()) {
+                            if (!floor.isMainBuilding && isAnnexTwin(roomType)) continue;
+                            String vn = String.format("x_%s_%d_%s", si.staff.name, floor.floorNumber, roomType);
+                            if (xVars.containsKey(vn)) vars.add(xVars.get(vn));
+                        }
+                        if (floor.isMainBuilding) {
+                            String tvn = String.format("t_%s_%d", si.staff.name, floor.floorNumber);
+                            if (twinVars.containsKey(tvn)) vars.add(twinVars.get(tvn));
+                        }
+                    }
+                    int bound = Math.min(base + extraNormal, supply);
+                    if (bound > 0 && !vars.isEmpty()) {
+                        model.addGreaterOrEqual(LinearExpr.sum(vars.toArray(new IntVar[0])), bound);
+                    }
+                }
+                if (extraTwin > 0) {
+                    int base = requiredAnnexTwinsByFloor != null
+                            ? requiredAnnexTwinsByFloor.getOrDefault(floor.floorNumber, 0) : 0;
+                    int supply = 0;
+                    for (Map.Entry<String, Integer> en : floor.roomCounts.entrySet()) {
+                        if (isAnnexTwin(en.getKey())) supply += en.getValue();
+                    }
+                    List<IntVar> vars = new ArrayList<>();
+                    for (AdaptiveRoomOptimizer.ExtendedStaffInfo si : staffList) {
+                        String tvn = String.format("t_%s_%d", si.staff.name, floor.floorNumber);
+                        if (twinVars.containsKey(tvn)) vars.add(twinVars.get(tvn));
+                    }
+                    int bound = Math.min(base + extraTwin, supply);
+                    if (bound > 0 && !vars.isEmpty()) {
+                        model.addGreaterOrEqual(LinearExpr.sum(vars.toArray(new IntVar[0])), bound);
+                    }
+                }
+            }
+        }
+
         // === ★追加: 除外階制約: スタッフごとの「割り振らない階」では通常清掃を0にする（ハード） ===
         // 対象は通常清掃（シングル等＋ツイン）のみ。ECOは除外階でも割り振ってよい（仕様）。
         // そのためフロア使用変数 y は固定せず、通常清掃の変数だけを0にする。
@@ -2075,6 +2201,37 @@ public class RoomAssignmentCPSATOptimizer {
                 }
                 String tVarName = String.format("t_%s_%d", staffName, floor.floorNumber);
                 if (twinVars.containsKey(tVarName)) model.addEquality(twinVars.get(tVarName), 0);
+            }
+        }
+
+        // === ★追加: 除外タイプ（ソフト制約）: スタッフごとの「割り振らない部屋タイプ」（建物別）===
+        // 対象は通常清掃のみ（ECOは対象外）。除外タイプの室数にペナルティを掛け、できるだけ0にする。
+        // ハード制約にはしない（守れない場合は除外を緩めて割り振る仕様）。
+        // フロア内でこのスタッフの除外タイプの室数が0であれば、そのタイプの部屋は同じフロアの
+        // 他スタッフ（または未割り当て）に回るため、部屋番号確定時（RoomNumberAssigner）の
+        // 同一フロア内交換で実際に除外タイプを避けられる。
+        // ※別館ツインはスタッフごとの室数が画面入力で固定（ハード）のため対象外。
+        List<IntVar> excludedTypeVars = new ArrayList<>();
+        for (AdaptiveRoomOptimizer.ExtendedStaffInfo staffInfo : staffList) {
+            String staffName = staffInfo.staff.name;
+            NormalRoomDistributionDialog.StaffDistribution dist =
+                    config.roomDistribution != null ?
+                            config.roomDistribution.get(staffName) : null;
+            if (dist == null || dist.excludedRoomTypes == null || dist.excludedRoomTypes.isEmpty()) continue;
+
+            LOGGER.info(String.format("除外タイプ（ソフト）: %s → %s", staffName, dist.getExcludedRoomTypesText()));
+
+            for (AdaptiveRoomOptimizer.FloorInfo floor : allFloors) {
+                // 禁煙/喫煙/電子タバコ（本館のみ）: 階の部屋がすべて除外区分なら、その階の通常清掃すべてが対象
+                boolean smokingExcludedFloor = floor.isMainBuilding
+                        && AdaptiveRoomOptimizer.isMainFloorFullySmokingExcluded(
+                                floor.floorNumber, dist.excludedRoomTypes);
+                for (String roomType : floor.roomCounts.keySet()) {
+                    if (!smokingExcludedFloor
+                            && !dist.isRoomTypeExcluded(floor.isMainBuilding, roomType)) continue;
+                    String vn = String.format("x_%s_%d_%s", staffName, floor.floorNumber, roomType);
+                    if (xVars.containsKey(vn)) excludedTypeVars.add(xVars.get(vn));
+                }
             }
         }
 
@@ -2612,6 +2769,11 @@ public class RoomAssignmentCPSATOptimizer {
         }
         for (IntVar ev : ecoShortageVars) {
             objectiveBuilder.addTerm(ev, 100);  // 1→100: ECO全室埋めをスコア均等化より優先
+            hasObjective = true;
+        }
+        for (IntVar xv : excludedTypeVars) {
+            // ★除外タイプ: 1室あたり重み90（ECO全室埋め(100)より弱く、点数差の許容幅維持(30/点)より強い）
+            objectiveBuilder.addTerm(xv, EXCLUDED_TYPE_WEIGHT);
             hasObjective = true;
         }
         for (IntVar dv : deadbandExcessVars) {
@@ -3196,7 +3358,7 @@ public class RoomAssignmentCPSATOptimizer {
      * 組み合わせのスコアばらつきを計算
      * 大浴清掃・本館通常清掃・別館通常清掃の3グループ内で
      * convertedTotalRooms の max-min を合計した値を返す（小さいほど均等）
-     * 故障者制限・業者制限スタッフは評価対象外
+     * 部屋数制限・業者制限スタッフは評価対象外
      */
     private static double calculateCombinationSpread(
             List<AdaptiveRoomOptimizer.StaffAssignment> assignments,
@@ -3209,7 +3371,7 @@ public class RoomAssignmentCPSATOptimizer {
         for (AdaptiveRoomOptimizer.StaffAssignment sa : assignments) {
             String name = sa.staff.name;
 
-            // 故障者制限・業者制限は除外
+            // 部屋数制限・業者制限は除外
             AdaptiveRoomOptimizer.PointConstraint pc = config.pointConstraints.get(name);
             if (pc != null && !"制限なし".equals(pc.constraintType)) continue;
 

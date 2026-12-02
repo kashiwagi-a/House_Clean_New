@@ -556,6 +556,11 @@ public class AssignmentEditorGUI extends JFrame {
     /**
      * 部屋リストアイテム
      */
+    /** 表示用の部屋タイプ。CSVの詳細コード（NS, ND, ANS など）があればそれを返す。 */
+    static String detailedType(FileProcessor.Room room) {
+        return (room.rawRoomType != null && !room.rawRoomType.isEmpty()) ? room.rawRoomType : room.roomType;
+    }
+
     static class RoomListItem {
         FileProcessor.Room room;
         int floor;
@@ -570,7 +575,7 @@ public class AssignmentEditorGUI extends JFrame {
             String floorName = floor <= 20 ?
                     floor + "階" : "別館" + (floor - 20) + "階";
             // エコ部屋の場合は「エコ」を表示
-            String typeDisplay = room.isEco ? room.roomType + "/エコ" : room.roomType;
+            String typeDisplay = room.isEco ? detailedType(room) + "/エコ" : detailedType(room);
             return room.roomNumber + " (" + typeDisplay + ") - " + floorName;
         }
     }
@@ -1416,7 +1421,7 @@ public class AssignmentEditorGUI extends JFrame {
                     room.building,
                     room.roomNumber,
                     staffName,
-                    room.roomType,
+                    detailedType(room),
                     ecoDisplay,
                     roomRemarksMap.getOrDefault(room.roomNumber, "")
             });
@@ -1631,6 +1636,9 @@ public class AssignmentEditorGUI extends JFrame {
                 bathType,
                 originalDistribution);  // ★元の設定値を使用
 
+        // ★★指定部屋: 候補（非ECOの通常清掃部屋）を設定
+        dialog.setSpecifiableRooms(cleaningData.roomsToClean);
+
         // ★★追加: 「階別の手動割り当て」を使えるようにするため、在庫・利用可能階・既存割当を渡す
         try {
             // 在庫（階プルダウンの選択肢・検証用）
@@ -1723,6 +1731,15 @@ public class AssignmentEditorGUI extends JFrame {
                 if (newLinenTarget != null) {
                     AdaptiveRoomOptimizer.setLinenTargetFloors(newLinenTarget);
                 }
+
+                // ★除外タイプ: スタッフごとの除外タイプを部屋番号確定（RoomNumberAssigner）へ反映する
+                AdaptiveRoomOptimizer.setStaffExcludedRoomTypes(newDistribution,
+                        processingResult != null && processingResult.cleaningDataObj != null
+                                ? processingResult.cleaningDataObj.roomsToClean : null);
+                // ★指定部屋: スタッフごとの「必ず清掃する部屋」を反映する
+                AdaptiveRoomOptimizer.setStaffSpecifiedRooms(newDistribution,
+                        processingResult != null && processingResult.cleaningDataObj != null
+                                ? processingResult.cleaningDataObj.roomsToClean : null);
 
                 if (useManual) {
                     // ★ CP-SATを通さず、手動レイアウトで確定
@@ -1968,7 +1985,7 @@ public class AssignmentEditorGUI extends JFrame {
 
                     // constraintTypeから制約タイプを判定
                     switch (pc.constraintType) {
-                        case "故障者制限":
+                        case "部屋数制限":
                             cType = RoomAssignmentApplication.StaffPointConstraint.ConstraintType.UPPER_LIMIT;
                             // roomDistributionから部屋数を取得して上限を推定
                             if (roomDist != null && roomDist.containsKey(staffName)) {
@@ -3310,7 +3327,7 @@ public class AssignmentEditorGUI extends JFrame {
                 if (value instanceof RoomListItem) {
                     RoomListItem item = (RoomListItem) value;
                     String ownerName = displayName(staffNameByItem.getOrDefault(item, "不明"));
-                    String typeDisplay = item.room.isEco ? item.room.roomType + "/エコ" : item.room.roomType;
+                    String typeDisplay = item.room.isEco ? detailedType(item.room) + "/エコ" : detailedType(item.room);
                     String floorName = item.floor <= 20 ? item.floor + "階" : "別館" + (item.floor - 20) + "階";
                     setText(item.room.roomNumber + " (" + typeDisplay + ") - " + floorName + " 【" + ownerName + "】");
 
@@ -4990,7 +5007,7 @@ public class AssignmentEditorGUI extends JFrame {
             Object[] rowData = {
                     false,
                     room.roomNumber,
-                    room.roomType,
+                    detailedType(room),
                     room.building,
                     room.floor + "階",
                     room.getStatusDisplay(),
@@ -5006,7 +5023,7 @@ public class AssignmentEditorGUI extends JFrame {
             Object[] rowData = {
                     false,
                     room.roomNumber,
-                    room.roomType,
+                    detailedType(room),
                     room.building,
                     room.floor + "階",
                     room.getStatusDisplay(),
@@ -5398,7 +5415,7 @@ public class AssignmentEditorGUI extends JFrame {
             Object[] rowData = {
                     false,
                     room.roomNumber,
-                    room.roomType,
+                    detailedType(room),
                     room.building,
                     room.floor + "階",
                     "out"  // 区分のデフォルトはout

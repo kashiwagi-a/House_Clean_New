@@ -105,6 +105,8 @@ public class PreExcludedRoomSelectionDialog extends JDialog {
                 String roomTypeCode = parts.length > 2 ? parts[2].trim() : "";
                 String brokenStatus = parts.length > 5 ? parts[5].trim() : "";
                 String roomStatus   = parts.length > 6 ? parts[6].trim() : "";
+                // ★部屋番号変更: 未チェックイン設定の部屋番号変更（変更元=未販売／変更先=未チェックイン）を反映
+                roomStatus = PendingRoomChangeStore.effectiveStatus(roomNumber, roomStatus);
 
                 if (roomNumber.isEmpty()) continue;
 
@@ -124,7 +126,7 @@ public class PreExcludedRoomSelectionDialog extends JDialog {
                 // チェックアウト（状態2）のみ対象。連泊（状態3）等は残し部屋設定の対象外
                 if (!"2".equals(roomStatus)) continue;
 
-                String roomType = determineRoomType(roomTypeCode);
+                String roomType = roomTypeCode; // CSVの詳細コード（NS, ND, ANS など）をそのまま表示
                 int floor       = extractFloor(roomNumber);
                 String building = isAnnexRoom(roomNumber) ? "別館" : "本館";
 
@@ -423,17 +425,6 @@ public class PreExcludedRoomSelectionDialog extends JDialog {
      */
     public Set<String> getSelectedExcludedRooms() {
         return new HashSet<>(selectedExcludedRooms);
-    }
-
-    // ユーティリティメソッド（FileProcessorと同一ロジック）
-    private String determineRoomType(String code) {
-        if (code.equals("S") || code.equals("NS") || code.equals("ANS")
-                || code.equals("ABF") || code.equals("AKS")) return "S";
-        if (code.equals("D") || code.equals("ND") || code.equals("AND")) return "D";
-        if (code.equals("T") || code.equals("NT") || code.equals("ANT")
-                || code.equals("ADT")) return "T";
-        if (code.equals("FD") || code.equals("NFD")) return "FD";
-        return code;
     }
 
     private int extractFloor(String roomNumber) {

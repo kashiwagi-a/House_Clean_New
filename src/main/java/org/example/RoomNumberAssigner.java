@@ -34,6 +34,18 @@ public class RoomNumberAssigner {
     // ★レイトアウト: 大浴場清掃スタッフから移せなかったレイトアウト部屋の警告
     private final List<String> lateOutWarnings = new ArrayList<>();
 
+    // ★除外タイプ: 除外を守れず緩めて割り当てた場合の警告
+    private final List<String> excludedTypeWarnings = new ArrayList<>();
+
+    // ★除外タイプ: スタッフ名 → 割り振らない部屋タイプのキー集合（"本館:T" などの形式）
+    private Map<String, Set<String>> excludedRoomTypes = new HashMap<>();
+
+    // ★指定部屋: スタッフ名 → そのスタッフが必ず清掃する部屋（通常清掃・非ECO）
+    private Map<String, List<FileProcessor.Room>> specifiedRooms = new HashMap<>();
+
+    // ★指定部屋: 指定どおりに割り当てられなかった場合の警告
+    private final List<String> specifiedRoomWarnings = new ArrayList<>();
+
     // ★未割り当て表示: 直近の assignDetailedRooms で未割り当てに残った部屋
     private final List<FileProcessor.Room> unassignedRooms = new ArrayList<>();
 
@@ -78,6 +90,22 @@ public class RoomNumberAssigner {
     }
 
     /**
+     * ★除外タイプ: 直近の assignDetailedRooms で、除外タイプを守れず緩めて割り当てた警告を返す。
+     * 空リストなら全スタッフが除外タイプの部屋を持っていない。
+     */
+    public List<String> getExcludedTypeWarnings() {
+        return new ArrayList<>(excludedTypeWarnings);
+    }
+
+    /**
+     * ★指定部屋: 直近の assignDetailedRooms で、指定部屋を指定のスタッフへ割り当てられなかった警告を返す。
+     * 空リストなら指定部屋はすべて指定どおりに割り当て済み。
+     */
+    public List<String> getSpecifiedRoomWarnings() {
+        return new ArrayList<>(specifiedRoomWarnings);
+    }
+
+    /**
      * ★未割り当て表示: 直近の assignDetailedRooms で未割り当てに残った部屋を返す。
      * 空リストなら全部屋が割り当て済み。
      */
@@ -99,6 +127,9 @@ public class RoomNumberAssigner {
         twinWarnings.clear();
         lateOutWarnings.clear();  // ★レイトアウト: 前回実行分の警告をクリア
         unassignedRooms.clear();  // ★未割り当て表示: 前回実行分をクリア
+        excludedTypeWarnings.clear();  // ★除外タイプ: 前回実行分の警告をクリア
+        // ★除外タイプ: スタッフごとの除外タイプを取得（未設定時は空＝従来動作）
+        this.excludedRoomTypes = AdaptiveRoomOptimizer.getStaffExcludedRoomTypes();
         annexLinenLowSide.clear(); // ★別館リネン庫: 前回実行分をクリア
         reservedRooms.clear();
         this.currentAssignments = assignments;
@@ -107,6 +138,14 @@ public class RoomNumberAssigner {
         this.requiredRooms = AdaptiveRoomOptimizer.getRequiredCleaningRooms();
         if (!requiredRooms.isEmpty()) {
             LOGGER.info("必須清掃部屋: " + requiredRooms.size() + "室を各フロアで優先的に割り当てます");
+        }
+
+        // ★指定部屋: スタッフごとの「必ず清掃する部屋」を取得（未設定時は空＝従来動作）。
+        //   必ず清掃する部屋のため、必須清掃部屋と同じく各フロアで優先的に取得し、未割り当てへ戻さない。
+        specifiedRoomWarnings.clear();
+        this.specifiedRooms = AdaptiveRoomOptimizer.getStaffSpecifiedRooms();
+        for (List<FileProcessor.Room> rooms : specifiedRooms.values()) {
+            for (FileProcessor.Room room : rooms) requiredRooms.add(room.roomNumber);
         }
 
         // 清掃対象の全部屋をプール
@@ -151,8 +190,14 @@ public class RoomNumberAssigner {
         // ★★★本館ツイン統合: 本館ツインを2室以上持つスタッフを同一フロア内交換で解消（1人1部屋まで）
         normalizeMainTwins(assignments, result);
 
+        // ★除外タイプ: 除外タイプの部屋を持つスタッフを同一フロア内交換で解消（できない場合は緩めて警告）
+        avoidExcludedRoomTypes(assignments, result, availableRooms);
+
         // ★レイトアウト: 大浴場清掃スタッフに割り当てられたレイトアウト部屋を同一フロア内交換で他スタッフへ移す
         avoidLateOutForBathStaff(assignments, result);
+
+        // ★指定部屋: 指定部屋を指定のスタッフへ同一フロア内交換で移す（他の調整より優先するため最後に行う）
+        enforceSpecifiedRooms(assignments, result, availableRooms);
 
         if (!availableRooms.isEmpty()) {
             // ★未割り当て表示: 呼び出し元が処理ログに表示できるよう記録
@@ -912,6 +957,9 @@ public class RoomNumberAssigner {
             // 受け手条件1: 本館ツインをまだ1室も持っていない（交換後も1人1部屋を維持）
             if (!collectMainTwins(receiverRooms).isEmpty()) continue;
 
+            // ★除外タイプ: 受け手がこのツインのタイプを除外している場合は渡さない
+            if (isExcludedFor(receiver.staff.name, twin)) continue;
+
             // 受け手条件2: 同一フロアに非ECO・非ツインの通常部屋を持つ
             //   → その中で最大番号の部屋を返してもらう（連続性維持）
             FileProcessor.Room giveBack = null;
@@ -919,6 +967,8 @@ public class RoomNumberAssigner {
                 if (room.floor != twin.floor) continue;
                 if (room.isEco) continue;
                 if (isMainTwinRoom(room)) continue;
+                // ★除外タイプ: 渡し手が除外しているタイプの部屋は返してもらわない
+                if (isExcludedFor(giver.staff.name, room)) continue;
                 if (giveBack == null
                         || extractRoomNumber(room.roomNumber) > extractRoomNumber(giveBack.roomNumber)) {
                     giveBack = room;
@@ -950,6 +1000,308 @@ public class RoomNumberAssigner {
                 twin.floor, twin.roomNumber, giver.staff.name,
                 bestGiveBack.roomNumber, bestReceiver.staff.name));
         return true;
+    }
+
+    // =====================================================
+    // ★除外タイプ: スタッフごとの「割り振らない部屋タイプ」（建物別・通常清掃のみ）
+    // =====================================================
+
+    /** ★除外タイプ: 指定スタッフにとって、この部屋が除外タイプ（通常清掃・非ECO）か */
+    private boolean isExcludedFor(String staffName, FileProcessor.Room room) {
+        if (room.isEco) return false;
+        Set<String> types = excludedRoomTypes.get(staffName);
+        if (types == null || types.isEmpty()) return false;
+        boolean isMain = "本館".equals(room.building);
+        if (types.contains(NormalRoomDistributionDialog.StaffDistribution.excludedTypeKey(
+                isMain, mapRoomType(room.roomType)))) return true;
+        // 禁煙/喫煙/電子タバコの指定は本館のみ（別館は全室禁煙のため対象外）
+        return isMain && room.rawRoomType != null
+                && types.contains(NormalRoomDistributionDialog.StaffDistribution.excludedTypeKey(
+                        true, PendingRoomChangeStore.smokingClass(room.rawRoomType)));
+    }
+
+    /**
+     * ★除外タイプ: 2つの部屋を1対1で入れ替えても、部屋数の内訳（負荷）が変わらないか。
+     * 本館はタイプ不問で部屋数を数えるため常に可。
+     * 別館はS・Dが同枠のためS⇔Dは可、それ以外は同じタイプ同士のみ可。
+     */
+    private boolean isSwappablePair(FileProcessor.Room a, FileProcessor.Room b) {
+        if (a.floor != b.floor || a.isEco || b.isEco) return false;
+        if ("本館".equals(a.building)) return true;
+        String ta = mapRoomType(a.roomType);
+        String tb = mapRoomType(b.roomType);
+        boolean aSd = "S".equals(ta) || "D".equals(ta);
+        boolean bSd = "S".equals(tb) || "D".equals(tb);
+        return (aSd && bSd) || ta.equals(tb);
+    }
+
+    /** ★除外タイプ: 部屋 out を手放して部屋 in を受け取った後も、本館ツインが1室以下に収まるか */
+    private boolean keepsMainTwinLimit(List<FileProcessor.Room> staffRooms,
+                                       FileProcessor.Room out, FileProcessor.Room in) {
+        if (!isMainTwinRoom(in) || isMainTwinRoom(out)) return true;  // ツインが増えない
+        return collectMainTwins(staffRooms).isEmpty();
+    }
+
+    /**
+     * 除外タイプの部屋（通常清掃・非ECO）を持つスタッフを検出し、同一フロア内の1対1交換で解消する。
+     *
+     * 交換相手（優先順）:
+     *  1. 同じフロアの他スタッフの通常清掃部屋
+     *     - 受け取る部屋が自分の除外タイプでないこと
+     *     - 渡す部屋が相手の除外タイプでないこと
+     *     - 交換後も双方が本館ツイン1室以下であること
+     *  2. 同じフロアの未割り当ての通常清掃部屋
+     *     - 手放す部屋が連泊（必ず清掃）・必須清掃部屋でないこと
+     * いずれも1対1の入れ替えで、本館はタイプ不問・別館はS⇔D（同枠）または同タイプ同士のみのため、
+     * 各スタッフの部屋数・担当階・エコ数・ツイン数は変わらない。
+     * 複数候補がある場合は、手放す部屋に部屋番号が最も近い部屋を選ぶ（部屋の連続性を保つため）。
+     *
+     * 交換相手がいない場合は除外を緩めてそのまま割り当て、excludedTypeWarnings に警告を記録する。
+     */
+    private void avoidExcludedRoomTypes(
+            List<AdaptiveRoomOptimizer.StaffAssignment> assignments,
+            Map<String, List<FileProcessor.Room>> result,
+            List<FileProcessor.Room> availableRooms) {
+
+        if (excludedRoomTypes.isEmpty()) return;
+
+        Set<String> modifiedStaffNames = new HashSet<>();
+
+        for (AdaptiveRoomOptimizer.StaffAssignment giver : assignments) {
+            String giverName = giver.staff.name;
+            List<FileProcessor.Room> giverRooms = result.get(giverName);
+            if (giverRooms == null || !excludedRoomTypes.containsKey(giverName)) continue;
+
+            List<FileProcessor.Room> targets = giverRooms.stream()
+                    .filter(r -> isExcludedFor(giverName, r))
+                    .collect(Collectors.toList());
+            if (targets.isEmpty()) continue;
+
+            List<FileProcessor.Room> unresolved = new ArrayList<>();
+
+            for (FileProcessor.Room target : targets) {
+                int targetNum = extractRoomNumber(target.roomNumber);
+
+                // 1. 同じフロアの他スタッフと交換
+                AdaptiveRoomOptimizer.StaffAssignment bestPartner = null;
+                FileProcessor.Room bestRoom = null;
+                for (AdaptiveRoomOptimizer.StaffAssignment partner : assignments) {
+                    String partnerName = partner.staff.name;
+                    if (partnerName.equals(giverName)) continue;
+                    List<FileProcessor.Room> partnerRooms = result.get(partnerName);
+                    if (partnerRooms == null) continue;
+                    if (isExcludedFor(partnerName, target)) continue;
+
+                    for (FileProcessor.Room candidate : partnerRooms) {
+                        if (!isSwappablePair(target, candidate)) continue;
+                        if (isExcludedFor(giverName, candidate)) continue;
+                        if (!keepsMainTwinLimit(giverRooms, target, candidate)) continue;
+                        if (!keepsMainTwinLimit(partnerRooms, candidate, target)) continue;
+                        if (bestRoom == null
+                                || Math.abs(extractRoomNumber(candidate.roomNumber) - targetNum)
+                                < Math.abs(extractRoomNumber(bestRoom.roomNumber) - targetNum)) {
+                            bestPartner = partner;
+                            bestRoom = candidate;
+                        }
+                    }
+                }
+
+                if (bestRoom != null) {
+                    List<FileProcessor.Room> partnerRooms = result.get(bestPartner.staff.name);
+                    giverRooms.remove(target);
+                    giverRooms.add(bestRoom);
+                    partnerRooms.remove(bestRoom);
+                    partnerRooms.add(target);
+                    modifiedStaffNames.add(giverName);
+                    modifiedStaffNames.add(bestPartner.staff.name);
+                    LOGGER.info(String.format("除外タイプ: %d階 %s(%s・%s) ⇔ %s(%s・%s) を交換",
+                            target.floor, target.roomNumber, mapRoomType(target.roomType), giverName,
+                            bestRoom.roomNumber, mapRoomType(bestRoom.roomType), bestPartner.staff.name));
+                    continue;
+                }
+
+                // 2. 同じフロアの未割り当て部屋と交換（連泊・必須清掃部屋は未割り当てに戻さない）
+                FileProcessor.Room bestFree = null;
+                if (!"3".equals(target.roomStatus) && !requiredRooms.contains(target.roomNumber)) {
+                    for (FileProcessor.Room candidate : availableRooms) {
+                        if (!isSwappablePair(target, candidate)) continue;
+                        if (isExcludedFor(giverName, candidate)) continue;
+                        if (!keepsMainTwinLimit(giverRooms, target, candidate)) continue;
+                        if (bestFree == null
+                                || Math.abs(extractRoomNumber(candidate.roomNumber) - targetNum)
+                                < Math.abs(extractRoomNumber(bestFree.roomNumber) - targetNum)) {
+                            bestFree = candidate;
+                        }
+                    }
+                }
+
+                if (bestFree != null) {
+                    giverRooms.remove(target);
+                    giverRooms.add(bestFree);
+                    availableRooms.remove(bestFree);
+                    availableRooms.add(target);
+                    modifiedStaffNames.add(giverName);
+                    LOGGER.info(String.format("除外タイプ: %d階 %s(%s・%s) ⇔ 未割り当て%s(%s) を交換",
+                            target.floor, target.roomNumber, mapRoomType(target.roomType), giverName,
+                            bestFree.roomNumber, mapRoomType(bestFree.roomType)));
+                    continue;
+                }
+
+                unresolved.add(target);
+            }
+
+            if (!unresolved.isEmpty()) {
+                String roomsText = unresolved.stream()
+                        .map(r -> r.roomNumber + "(" + r.building + mapRoomType(r.roomType) + ")")
+                        .collect(Collectors.joining(", "));
+                String warn = String.format(
+                        "%s: 除外タイプの部屋を%d室割り当てました（%s）。同じフロアに交換できる部屋がないため、"
+                                + "除外を緩めています",
+                        giverName, unresolved.size(), roomsText);
+                excludedTypeWarnings.add(warn);
+                LOGGER.warning("除外タイプ警告: " + warn);
+            }
+        }
+
+        // 交換が発生したスタッフの部屋リストを再ソート（従来と同じソート規則を適用）
+        for (AdaptiveRoomOptimizer.StaffAssignment assignment : assignments) {
+            if (modifiedStaffNames.contains(assignment.staff.name)) {
+                List<FileProcessor.Room> staffRooms = result.get(assignment.staff.name);
+                if (staffRooms != null) {
+                    sortAssignedRooms(assignment, staffRooms);
+                }
+            }
+        }
+    }
+
+    // =====================================================
+    // ★指定部屋: スタッフごとの「必ず清掃する部屋」
+    // =====================================================
+
+    /** ★指定部屋: この部屋が誰かの指定部屋か */
+    private boolean isSpecifiedRoom(FileProcessor.Room room) {
+        for (List<FileProcessor.Room> rooms : specifiedRooms.values()) {
+            for (FileProcessor.Room r : rooms) {
+                if (r.roomNumber.equals(room.roomNumber)) return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 指定部屋を、指定したスタッフへ同一フロア内の1対1交換で移す。
+     *
+     * 指定部屋を今持っているのが他スタッフの場合はそのスタッフと、未割り当ての場合は未割り当てと、
+     * 指定スタッフが同じフロアで持つ通常清掃部屋1室を入れ替える。
+     * 1対1の入れ替えで、本館はタイプ不問・別館はS⇔D（同枠）または同タイプ同士のみのため、
+     * 各スタッフの部屋数・担当階・エコ数・別館ツイン数は変わらない。
+     * 手放す部屋は、他の指定部屋を避けたうえで、本館ツイン1室以下・相手の除外タイプを守れる部屋を優先し、
+     * その中で指定部屋に部屋番号が最も近い部屋を選ぶ。未割り当てへ戻す場合は連泊・必須清掃部屋を戻さない。
+     *
+     * 指定スタッフがそのフロアに交換できる部屋を持っていない場合は、specifiedRoomWarnings に警告を記録する。
+     */
+    private void enforceSpecifiedRooms(
+            List<AdaptiveRoomOptimizer.StaffAssignment> assignments,
+            Map<String, List<FileProcessor.Room>> result,
+            List<FileProcessor.Room> availableRooms) {
+
+        if (specifiedRooms.isEmpty()) return;
+
+        Set<String> modifiedStaffNames = new HashSet<>();
+
+        for (AdaptiveRoomOptimizer.StaffAssignment owner : assignments) {
+            String ownerName = owner.staff.name;
+            List<FileProcessor.Room> wanted = specifiedRooms.get(ownerName);
+            if (wanted == null) continue;
+            List<FileProcessor.Room> ownerRooms = result.computeIfAbsent(ownerName, k -> new ArrayList<>());
+
+            for (FileProcessor.Room wantedRoom : wanted) {
+                // 清掃対象のプール上の同じ部屋（部屋番号で照合）を探す
+                FileProcessor.Room target = null;
+                String holderName = null;  // null=未割り当て
+                for (FileProcessor.Room r : ownerRooms) {
+                    if (r.roomNumber.equals(wantedRoom.roomNumber)) { target = r; holderName = ownerName; break; }
+                }
+                if (target != null) continue;  // すでに指定スタッフが担当
+                for (Map.Entry<String, List<FileProcessor.Room>> e : result.entrySet()) {
+                    for (FileProcessor.Room r : e.getValue()) {
+                        if (r.roomNumber.equals(wantedRoom.roomNumber)) { target = r; holderName = e.getKey(); break; }
+                    }
+                    if (target != null) break;
+                }
+                if (target == null) {
+                    for (FileProcessor.Room r : availableRooms) {
+                        if (r.roomNumber.equals(wantedRoom.roomNumber)) { target = r; break; }
+                    }
+                }
+                if (target == null || target.isEco) {
+                    String warn = String.format("%s: 指定部屋 %s は通常清掃の対象にないため割り当てられませんでした",
+                            ownerName, wantedRoom.roomNumber);
+                    specifiedRoomWarnings.add(warn);
+                    LOGGER.warning("指定部屋警告: " + warn);
+                    continue;
+                }
+
+                List<FileProcessor.Room> holderRooms = holderName != null ? result.get(holderName) : null;
+                int targetNum = extractRoomNumber(target.roomNumber);
+
+                // 指定スタッフが手放す部屋を選ぶ
+                FileProcessor.Room bestGive = null;
+                long bestScore = Long.MAX_VALUE;
+                for (FileProcessor.Room candidate : ownerRooms) {
+                    if (!isSwappablePair(target, candidate)) continue;
+                    if (isSpecifiedRoom(candidate)) continue;
+                    long score = Math.abs(extractRoomNumber(candidate.roomNumber) - targetNum);
+                    if (holderRooms == null) {
+                        // 未割り当てへ戻すことになるため、連泊・必須清掃部屋は手放さない
+                        if ("3".equals(candidate.roomStatus) || requiredRooms.contains(candidate.roomNumber)) continue;
+                    } else {
+                        if (isExcludedFor(holderName, candidate)) score += 1_000_000L;
+                        if (!keepsMainTwinLimit(holderRooms, target, candidate)) score += 10_000_000L;
+                    }
+                    if (!keepsMainTwinLimit(ownerRooms, candidate, target)) score += 10_000_000L;
+                    if (score < bestScore) {
+                        bestScore = score;
+                        bestGive = candidate;
+                    }
+                }
+
+                if (bestGive == null) {
+                    String warn = String.format(
+                            "%s: 指定部屋 %s を割り当てられませんでした（%d階に入れ替えできる担当部屋がありません）",
+                            ownerName, target.roomNumber, target.floor > 20 ? target.floor - 20 : target.floor);
+                    specifiedRoomWarnings.add(warn);
+                    LOGGER.warning("指定部屋警告: " + warn);
+                    continue;
+                }
+
+                ownerRooms.remove(bestGive);
+                ownerRooms.add(target);
+                modifiedStaffNames.add(ownerName);
+                if (holderRooms != null) {
+                    holderRooms.remove(target);
+                    holderRooms.add(bestGive);
+                    modifiedStaffNames.add(holderName);
+                    LOGGER.info(String.format("指定部屋: %s を %s へ割り当て（%s の %s と交換）",
+                            target.roomNumber, ownerName, holderName, bestGive.roomNumber));
+                } else {
+                    availableRooms.remove(target);
+                    availableRooms.add(bestGive);
+                    LOGGER.info(String.format("指定部屋: 未割り当ての %s を %s へ割り当て（%s は未割り当てへ）",
+                            target.roomNumber, ownerName, bestGive.roomNumber));
+                }
+            }
+        }
+
+        // 交換が発生したスタッフの部屋リストを再ソート（従来と同じソート規則を適用）
+        for (AdaptiveRoomOptimizer.StaffAssignment assignment : assignments) {
+            if (modifiedStaffNames.contains(assignment.staff.name)) {
+                List<FileProcessor.Room> staffRooms = result.get(assignment.staff.name);
+                if (staffRooms != null) {
+                    sortAssignedRooms(assignment, staffRooms);
+                }
+            }
+        }
     }
 
     /** ★★★本館ツイン統合: 部屋リストから本館の通常清掃ツイン（非ECO）のみ抽出 */

@@ -121,7 +121,7 @@ public class RoomAssignmentApplication extends JFrame {
 
         public enum ConstraintType {
             NONE("制限なし"),
-            UPPER_LIMIT("故障者制限"),
+            UPPER_LIMIT("部屋数制限"),
             LOWER_RANGE("リライアンス用");
 
             public final String displayName;
@@ -574,6 +574,7 @@ public class RoomAssignmentApplication extends JFrame {
         pendingRoomSettingsButton.setBackground(new Color(255, 140, 0));
         pendingRoomSettingsButton.setForeground(Color.BLACK);
         System.clearProperty("pendingRoomSettings");
+        PendingRoomChangeStore.clear();
 
         updateButtonStates();
     }
@@ -891,7 +892,7 @@ public class RoomAssignmentApplication extends JFrame {
                 Map<String, PendingRoomSelectionDialog.PendingRoomInfo> pendingData = dialog.getPendingRoomData();
 
                 long changedCount = pendingData.values().stream()
-                        .filter(info -> !"1".equals(info.newStatus) || info.isEco)
+                        .filter(info -> !"1".equals(info.newStatus) || info.isEco || info.changedTo != null)
                         .count();
 
                 appendLog("未チェックイン部屋設定が完了しました:");
@@ -899,8 +900,9 @@ public class RoomAssignmentApplication extends JFrame {
 
                 if (changedCount > 0) {
                     pendingData.values().stream()
-                            .filter(info -> !"1".equals(info.newStatus) || info.isEco)
+                            .filter(info -> !"1".equals(info.newStatus) || info.isEco || info.changedTo != null)
                             .forEach(info -> appendLog("    " + info.roomNumber
+                                    + (info.changedTo != null ? " → 部屋番号変更: " + info.changedTo : "")
                                     + " → " + info.getStatusDisplay()
                                     + (info.isEco ? ", エコ清掃" : "")));
                 }
@@ -977,7 +979,7 @@ public class RoomAssignmentApplication extends JFrame {
         }
 
         try {
-            RoomRemarksDialog dialog = new RoomRemarksDialog(this, selectedRoomFile);
+            RoomRemarksDialog dialog = new RoomRemarksDialog(this, selectedRoomFile, selectedBrokenRoomsForCleaning);
             dialog.setVisible(true);
 
             if (dialog.getDialogResult()) {
@@ -1233,6 +1235,11 @@ public class RoomAssignmentApplication extends JFrame {
         }
         final List<StaffPointConstraint> pointConstraints = tmpConstraints;
         final Map<String, NormalRoomDistributionDialog.StaffDistribution> roomDistribution = tmpDistribution;
+        // ★除外タイプ: スタッフごとの除外タイプを部屋番号確定（RoomNumberAssigner）へ反映する
+        //   （未設定・キャンセル時は空になり従来動作に戻る）
+        AdaptiveRoomOptimizer.setStaffExcludedRoomTypes(roomDistribution, cleaningData.roomsToClean);
+        // ★指定部屋: スタッフごとの「必ず清掃する部屋」を最適化（CP-SAT）と部屋番号確定へ反映する
+        AdaptiveRoomOptimizer.setStaffSpecifiedRooms(roomDistribution, cleaningData.roomsToClean);
 
         // 大浴場清掃スタッフの集計
         final long bathStaffCount = pointConstraints.stream()
@@ -1268,8 +1275,14 @@ public class RoomAssignmentApplication extends JFrame {
             roomDistribution.values().forEach(dist -> {
                 String floorInfo = (dist.preferredFloors != null && !dist.preferredFloors.isEmpty())
                         ? " [指定階: " + dist.getPreferredFloorsText() + "]" : "";
+                if (dist.specifiedRooms != null && !dist.specifiedRooms.isEmpty()) {
+                    floorInfo += " [指定部屋: " + dist.getSpecifiedRoomsText() + "]";
+                }
                 if (dist.excludedFloors != null && !dist.excludedFloors.isEmpty()) {
                     floorInfo += " [除外階: " + dist.getExcludedFloorsText() + "]";
+                }
+                if (dist.excludedRoomTypes != null && !dist.excludedRoomTypes.isEmpty()) {
+                    floorInfo += " [除外タイプ: " + dist.getExcludedRoomTypesText() + "]";
                 }
                 String linenInfo = dist.isLinenClosetCleaning
                         ? String.format(" [リネン庫: %d階分]", dist.linenClosetFloorCount) : "";
@@ -1305,6 +1318,14 @@ public class RoomAssignmentApplication extends JFrame {
                 // ★レイトアウト: 大浴場清掃スタッフから移せなかった場合の警告を表示
                 for (String warn : assigner.getLateOutWarnings()) {
                     appendLog("【レイトアウト警告】" + warn);
+                }
+                // ★除外タイプ: 除外を守れず緩めて割り当てた場合の警告を表示
+                for (String warn : assigner.getExcludedTypeWarnings()) {
+                    appendLog("【除外タイプ警告】" + warn);
+                }
+                // ★指定部屋: 指定どおりに割り振れなかった場合の警告を表示
+                for (String warn : assigner.getSpecifiedRoomWarnings()) {
+                    appendLog("【指定部屋警告】" + warn);
                 }
                 // ★未割り当て表示: 未割り当てに残った部屋を処理ログに表示
                 appendUnassignedRoomsLog(assigner.getUnassignedRooms());
@@ -1403,6 +1424,14 @@ public class RoomAssignmentApplication extends JFrame {
                         // ★レイトアウト: 大浴場清掃スタッフから移せなかった場合の警告を表示
                         for (String warn : assigner.getLateOutWarnings()) {
                             appendLog("【レイトアウト警告】" + warn);
+                        }
+                        // ★除外タイプ: 除外を守れず緩めて割り当てた場合の警告を表示
+                        for (String warn : assigner.getExcludedTypeWarnings()) {
+                            appendLog("【除外タイプ警告】" + warn);
+                        }
+                        // ★指定部屋: 指定どおりに割り振れなかった場合の警告を表示
+                        for (String warn : assigner.getSpecifiedRoomWarnings()) {
+                            appendLog("【指定部屋警告】" + warn);
                         }
                         // ★未割り当て表示: 未割り当てに残った部屋を処理ログに表示
                         appendUnassignedRoomsLog(assigner.getUnassignedRooms());
@@ -1647,6 +1676,8 @@ public class RoomAssignmentApplication extends JFrame {
 
         // ★★必須清掃: 選択肢（非ECOの通常清掃部屋）と前回選択を設定
         dialog.setRequiredSelectionRooms(requiredSelectableRooms);
+        // ★★指定部屋: 候補（非ECOの通常清掃部屋）を設定
+        dialog.setSpecifiableRooms(requiredSelectableRooms);
         dialog.setRequiredCleaningSelection(this.lastRequiredCleaningFloors, this.lastRequiredCleaningRooms);
 
         // ★★追加: 初回フローでは「スタッフ選択に戻る」ボタンを表示する
@@ -1888,9 +1919,9 @@ public class RoomAssignmentApplication extends JFrame {
 
         JPanel infoPanel = new JPanel(new GridLayout(6, 1));
         infoPanel.setBorder(BorderFactory.createTitledBorder("設定方法"));
-        infoPanel.add(new JLabel("• 制限タイプ:「制限なし」、「故障者制限」、「業者制限」から選択"));
-        infoPanel.add(new JLabel("• 故障者制限:正の数値(例:18 = 最大18部屋まで)"));
-        infoPanel.add(new JLabel("• 業者制限:最小-最大(例:20-25 = 20から25部屋)"));
+        infoPanel.add(new JLabel("• 制限タイプ:「制限なし」、「部屋数制限」、「業者」から選択"));
+        infoPanel.add(new JLabel("• 部屋数制限:正の数値(例:18 = 最大18部屋まで)"));
+        infoPanel.add(new JLabel("• 業者:最小-最大(例:20-25 = 20から25部屋)"));
         infoPanel.add(new JLabel("• 建物指定:「両方」、「本館のみ」、「別館のみ」から選択"));
         infoPanel.add(new JLabel("• 大浴場清掃:チェックを入れて下さい"));
         infoPanel.add(new JLabel("• 備品発注:チェックを入れて下さい(大浴場清掃とは併用不可。通常清掃から-6室)"));
@@ -1920,11 +1951,11 @@ public class RoomAssignmentApplication extends JFrame {
                     String statusText;
 
                     if (prev.constraintType == StaffPointConstraint.ConstraintType.UPPER_LIMIT) {
-                        constraintTypeText = "故障者制限";
+                        constraintTypeText = "部屋数制限";
                         constraintValueText = String.valueOf(prev.upperLimit);
-                        statusText = "設定済み(故障者" + prev.upperLimit + "P)";
+                        statusText = "設定済み(部屋数制限" + prev.upperLimit + "P)";
                     } else if (prev.constraintType == StaffPointConstraint.ConstraintType.LOWER_RANGE) {
-                        constraintTypeText = "業者制限";
+                        constraintTypeText = "業者";
                         constraintValueText = prev.lowerMinLimit + "〜" + prev.lowerMaxLimit;
                         statusText = "設定済み(業者" + prev.lowerMinLimit + "〜" + prev.lowerMaxLimit + "P)";
                     } else {
@@ -1952,7 +1983,7 @@ public class RoomAssignmentApplication extends JFrame {
         table.setRowHeight(28);
         table.getTableHeader().setFont(tableFont);
 
-        String[] constraintTypes = {"制限なし", "故障者制限", "業者制限"};
+        String[] constraintTypes = {"制限なし", "部屋数制限", "業者"};
         JComboBox<String> constraintCombo = new JComboBox<>(constraintTypes);
         constraintCombo.setFont(tableFont);
         table.getColumnModel().getColumn(1).setCellEditor(new DefaultCellEditor(constraintCombo));
@@ -2076,14 +2107,14 @@ public class RoomAssignmentApplication extends JFrame {
 
                     if (!value.trim().isEmpty()) {
                         try {
-                            if ("故障者制限".equals(constraintType)) {
+                            if ("部屋数制限".equals(constraintType)) {
                                 double limit = Double.parseDouble(value.trim());
                                 if (limit > 0) {
-                                    tableModel.setValueAt("設定済み(故障者" + limit + "P)", editingRow, 6);
+                                    tableModel.setValueAt("設定済み(部屋数制限" + limit + "P)", editingRow, 6);
                                 } else {
                                     tableModel.setValueAt("正の数値を入力してください", editingRow, 6);
                                 }
-                            } else if ("業者制限".equals(constraintType)) {
+                            } else if ("業者".equals(constraintType)) {
                                 if (value.contains("〜") || value.contains("-") || value.contains("~")) {
                                     String[] parts;
                                     if (value.contains("〜")) {
@@ -2225,10 +2256,10 @@ public class RoomAssignmentApplication extends JFrame {
                         double lowerMin = 0;
                         double lowerMax = 0;
 
-                        if ("故障者制限".equals(constraintType)) {
+                        if ("部屋数制限".equals(constraintType)) {
                             cType = StaffPointConstraint.ConstraintType.UPPER_LIMIT;
                             upperLimit = Double.parseDouble(constraintValue.trim());
-                        } else if ("業者制限".equals(constraintType)) {
+                        } else if ("業者".equals(constraintType)) {
                             cType = StaffPointConstraint.ConstraintType.LOWER_RANGE;
                             String[] parts;
                             if (constraintValue.contains("〜")) {

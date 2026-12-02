@@ -131,13 +131,15 @@ public class BrokenRoomSelectionDialog extends JDialog {
                 String roomTypeCode = parts.length > 2 ? parts[2].trim() : "";
                 String brokenStatus = parts.length > 5 ? parts[5].trim() : "";
                 String roomStatus = parts.length > 6 ? parts[6].trim() : "";  // 清掃状態（7列目）
+                // ★部屋番号変更: 未チェックイン設定の部屋番号変更（変更元=未販売／変更先=未チェックイン）を反映
+                roomStatus = PendingRoomChangeStore.effectiveStatus(roomNumber, roomStatus);
 
                 boolean isBroken = "1".equals(brokenStatus);
                 boolean isUnsold = "0".equals(roomStatus);  // ウォークイン（状態0）
 
                 // 故障部屋（6列目=1）またはウォークイン部屋（7列目=0）を対象
                 if ((isBroken || isUnsold) && !roomNumber.isEmpty()) {
-                    String roomType = determineRoomType(roomTypeCode);
+                    String roomType = roomTypeCode; // CSVの詳細コード（NS, ND, ANS など）をそのまま表示
                     int floor = extractFloor(roomNumber);
                     String building = isAnnexRoom(roomNumber) ? "別館" : "本館";
 
@@ -393,25 +395,6 @@ public class BrokenRoomSelectionDialog extends JDialog {
      */
     public Map<String, BrokenRoomInfo> getBrokenRoomData() {
         return new HashMap<>(brokenRoomData);
-    }
-
-    // ユーティリティメソッド（FileProcessorから複製）
-    private String determineRoomType(String roomTypeCode) {
-        if (roomTypeCode.equals("S") || roomTypeCode.equals("NS") ||
-                roomTypeCode.equals("ANS") || roomTypeCode.equals("ABF") ||
-                roomTypeCode.equals("AKS")) {
-            return "S";
-        } else if (roomTypeCode.equals("D") || roomTypeCode.equals("ND") ||
-                roomTypeCode.equals("AND")) {
-            return "D";
-        } else if (roomTypeCode.equals("T") || roomTypeCode.equals("NT") ||
-                roomTypeCode.equals("ANT") || roomTypeCode.equals("ADT")) {
-            return "T";
-        } else if (roomTypeCode.equals("FD") || roomTypeCode.equals("NFD")) {
-            return "FD";
-        } else {
-            return roomTypeCode;
-        }
     }
 
     private int extractFloor(String roomNumber) {

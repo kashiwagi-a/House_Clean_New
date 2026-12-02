@@ -104,6 +104,10 @@ public class NormalRoomDistributionDialog extends JDialog {
     //   選択肢となる通常清掃部屋（非ECO）。呼び出し元（RoomAssignmentApplication）が設定する。
     private List<FileProcessor.Room> requiredSelectableRooms = new ArrayList<>();
 
+    // ★★追加: 指定部屋の候補（当日の通常清掃部屋・非ECO）。呼び出し元が設定する。
+    //   入力された部屋番号の表記揃えとバリデーションに使用する。
+    private List<FileProcessor.Room> specifiableRooms = new ArrayList<>();
+
     // ★★追加(入れ替え機能): 入れ替え対象選択用チェックボックス（スタッフ名→チェックボックス）
     private final Map<String, JCheckBox> swapSelectionBoxes = new LinkedHashMap<>();
     // ★★追加(入れ替え機能): 「選択」列の固定幅（狭くするためGridLayoutから独立させる）
@@ -143,9 +147,20 @@ public class NormalRoomDistributionDialog extends JDialog {
         // ★★追加: 指定階（空の場合は制限なし）
         public Set<Integer> preferredFloors;
 
+        // ★★追加: 指定部屋（このスタッフが必ず清掃する部屋の部屋番号。空の場合は指定なし。通常清掃のみ）
+        //   部屋番号は当日の清掃対象（FileProcessor.Room.roomNumber）と同じ表記で保持する。
+        public Set<String> specifiedRooms = new TreeSet<>();
+
         // ★★追加: 除外階（このスタッフに通常清掃を割り振らない階。空の場合は制限なし。ECOは対象外）
         //   指定階と同じく実際の階数で保持する（別館も実階。本館・別館の同じ階数の両方に効く）
         public Set<Integer> excludedFloors = new HashSet<>();
+
+        // ★★追加: 除外タイプ（このスタッフに通常清掃を割り振らない部屋タイプ。建物別。ECOは対象外）
+        //   キーは excludedTypeKey(本館か, 区分) の形式（例: "本館:T", "別館:D", "本館:喫煙"）。
+        //   区分は部屋タイプ（本館 S/D/T/FD、別館 S/D/T）と、本館のみ禁煙/喫煙/電子タバコ。
+        //   別館は全室禁煙のため、禁煙/喫煙/電子タバコの指定は本館のみ。
+        //   守れない場合は除外を緩めて割り振る（ソフト制約）。
+        public Set<String> excludedRoomTypes = new HashSet<>();
 
         // ★★追加: リネン庫清掃
         public boolean isLinenClosetCleaning;
@@ -187,8 +202,12 @@ public class NormalRoomDistributionDialog extends JDialog {
             this.annexSingleAssignedRooms = other.annexSingleAssignedRooms;
             this.annexTwinAssignedRooms = other.annexTwinAssignedRooms;
             this.preferredFloors = new HashSet<>(other.preferredFloors);
+            this.specifiedRooms = other.specifiedRooms != null
+                    ? new TreeSet<>(other.specifiedRooms) : new TreeSet<>();
             this.excludedFloors = other.excludedFloors != null
                     ? new HashSet<>(other.excludedFloors) : new HashSet<>();
+            this.excludedRoomTypes = other.excludedRoomTypes != null
+                    ? new HashSet<>(other.excludedRoomTypes) : new HashSet<>();
             this.isLinenClosetCleaning = other.isLinenClosetCleaning;
             this.linenClosetFloorCount = other.linenClosetFloorCount;
             this.ecoUpperLimit = other.ecoUpperLimit;  // ★★追加: ECO上限のコピー
@@ -217,6 +236,41 @@ public class NormalRoomDistributionDialog extends JDialog {
                 preferredFloors = new HashSet<>();
             }
             parseFloorsText(text, preferredFloors);
+        }
+
+        // ★★追加: 指定部屋の文字列表現を取得（"0305,2210" 形式）
+        public String getSpecifiedRoomsText() {
+            if (specifiedRooms == null || specifiedRooms.isEmpty()) {
+                return "";
+            }
+            return String.join(",", specifiedRooms);
+        }
+
+        /** ★★追加: 除外タイプのキーを作る（例: "本館:T"） */
+        public static String excludedTypeKey(boolean isMain, String roomType) {
+            return (isMain ? "本館" : "別館") + ":" + roomType;
+        }
+
+        /** ★★追加: 指定の建物・部屋タイプ（S/D/T/FD）がこのスタッフの除外タイプか */
+        public boolean isRoomTypeExcluded(boolean isMain, String roomType) {
+            return excludedRoomTypes != null
+                    && excludedRoomTypes.contains(excludedTypeKey(isMain, roomType));
+        }
+
+        /** ★★追加: 除外タイプの表示文字列（例: "本館T 別館S,D"。未設定は空文字） */
+        public String getExcludedRoomTypesText() {
+            if (excludedRoomTypes == null || excludedRoomTypes.isEmpty()) return "";
+            StringBuilder sb = new StringBuilder();
+            for (boolean isMain : new boolean[]{true, false}) {
+                List<String> types = new ArrayList<>();
+                for (String t : excludableOptions(isMain)) {
+                    if (isRoomTypeExcluded(isMain, t)) types.add(t);
+                }
+                if (types.isEmpty()) continue;
+                if (sb.length() > 0) sb.append(" ");
+                sb.append(isMain ? "本館" : "別館").append(String.join(",", types));
+            }
+            return sb.toString();
         }
 
         // ★★追加: 除外階の文字列表現を取得（"2,3,5" 形式）
@@ -285,6 +339,25 @@ public class NormalRoomDistributionDialog extends JDialog {
             // 9部屋以降は+1ずつ増加
             return 12.0 + (twinRooms - 8);
         }
+    }
+
+    /** ★★追加: 除外タイプで指定できる部屋タイプ（本館は4区分） */
+    public static final String[] EXCLUDABLE_ROOM_TYPES = {"S", "D", "T", "FD"};
+    /** ★★追加: 別館で指定できる部屋タイプ（別館にFDは無い） */
+    public static final String[] EXCLUDABLE_ANNEX_ROOM_TYPES = {"S", "D", "T"};
+    /** ★★追加: 除外タイプで指定できる禁煙/喫煙の区分（本館のみ。別館は全室禁煙のため指定不可） */
+    public static final String[] EXCLUDABLE_SMOKING_CLASSES = {"禁煙", "喫煙", "電子タバコ"};
+
+    /** ★★追加: 建物ごとに除外タイプとして指定できる区分の一覧（表示順） */
+    public static List<String> excludableOptions(boolean isMain) {
+        List<String> options = new ArrayList<>();
+        if (isMain) {
+            options.addAll(Arrays.asList(EXCLUDABLE_ROOM_TYPES));
+            options.addAll(Arrays.asList(EXCLUDABLE_SMOKING_CLASSES));
+        } else {
+            options.addAll(Arrays.asList(EXCLUDABLE_ANNEX_ROOM_TYPES));
+        }
+        return options;
     }
 
     private static class StaffConstraintInfo {
@@ -521,17 +594,17 @@ public class NormalRoomDistributionDialog extends JDialog {
         selectHeaderLabel.setPreferredSize(new Dimension(SELECT_COLUMN_WIDTH, 25));
         headerPanel.add(selectHeaderLabel, BorderLayout.WEST);
 
-        JPanel headerCells = new JPanel(new GridLayout(1, 12));  // ★★変更: 除外階列の追加で11→12列
+        JPanel headerCells = new JPanel(new GridLayout(1, 14));  // ★★変更: 指定部屋列の追加で13→14列
         headerCells.setOpaque(false);
 
         // ECO列・通常合計列を削除（ECOはCP-SATが自動配分）
         // ★★追加: ECO上限列（CP-SATのECO自動配分に対する上限。空欄=制限なし）
         // ★★★本館ツイン統合: 「本館S」「本館T」を「本館」1列（合計値）に統合
-        String[] headers = {"スタッフ名", "制限タイプ", "お風呂", "リネン庫", "リネン庫階数", "ECO上限", "指定階", "除外階",
+        String[] headers = {"スタッフ名", "制限タイプ", "お風呂", "リネン庫", "リネン庫階数", "ECO上限", "指定階", "指定部屋", "除外階", "除外タイプ",
                 "本館",
                 "別館S", "別館T",
                 "換算合計"};
-        int[] widths = {100, 100, 50, 55, 70, 60, 100, 100, 80, 80, 80, 100};
+        int[] widths = {100, 100, 50, 55, 70, 60, 100, 100, 100, 100, 80, 80, 80, 100};
 
         for (int i = 0; i < headers.length; i++) {
             JLabel headerLabel = new JLabel(headers[i], JLabel.CENTER);
@@ -575,8 +648,8 @@ public class NormalRoomDistributionDialog extends JDialog {
             if (s1.isSuppliesOrder != s2.isSuppliesOrder) {
                 return s1.isSuppliesOrder ? -1 : 1;
             }
-            boolean s1IsBroken = "故障者制限".equals(s1.constraintType);
-            boolean s2IsBroken = "故障者制限".equals(s2.constraintType);
+            boolean s1IsBroken = "部屋数制限".equals(s1.constraintType);
+            boolean s2IsBroken = "部屋数制限".equals(s2.constraintType);
             if (s1IsBroken != s2IsBroken) {
                 return s1IsBroken ? -1 : 1;
             }
@@ -643,7 +716,7 @@ public class NormalRoomDistributionDialog extends JDialog {
             rowContainer.add(selectPanel, BorderLayout.WEST);
 
             // 従来の列部分（スタッフ名〜換算合計）。既存リスナーはこのrowPanelを参照する
-            JPanel rowPanel = new JPanel(new GridLayout(1, 12));  // ★★変更: 除外階列の追加で11→12列
+            JPanel rowPanel = new JPanel(new GridLayout(1, 14));  // ★★変更: 指定部屋列の追加で13→14列
 
             // スタッフ名（★★追加: ドラッグで行の並べ替えが可能）
             JLabel nameLabel = new JLabel(staff.staffName, JLabel.CENTER);
@@ -755,6 +828,20 @@ public class NormalRoomDistributionDialog extends JDialog {
             floorPanel.add(floorField);
             rowPanel.add(floorPanel);
 
+            // ★★追加: 指定部屋ボタン（このスタッフが必ず清掃する部屋を一覧から選ぶ。通常清掃のみ）
+            JPanel specifiedRoomPanel = new JPanel(new BorderLayout());
+            specifiedRoomPanel.setBorder(BorderFactory.createMatteBorder(0, 0, 0, 1, Color.GRAY));
+            String specifiedRoomText = staff.getSpecifiedRoomsText();
+            JButton specifiedRoomButton = new JButton(specifiedRoomText.isEmpty() ? "設定" : specifiedRoomText);
+            specifiedRoomButton.setFont(new Font("MS Gothic", Font.PLAIN, 11));
+            specifiedRoomButton.setMargin(new Insets(1, 2, 1, 2));
+            specifiedRoomButton.setToolTipText(specifiedRoomText.isEmpty()
+                    ? "このスタッフが必ず清掃する部屋を一覧から選びます"
+                    : "指定部屋: " + specifiedRoomText + "（この部屋は必ずこのスタッフに割り振ります）");
+            specifiedRoomButton.addActionListener(e -> openSpecifiedRoomDialog(staff));
+            specifiedRoomPanel.add(specifiedRoomButton, BorderLayout.CENTER);
+            rowPanel.add(specifiedRoomPanel);
+
             // ★★追加: 除外階テキストフィールド（このスタッフに通常清掃を割り振らない階。ECOは可）
             JPanel excludedFloorPanel = new JPanel(new FlowLayout(FlowLayout.CENTER, 2, 0));
             excludedFloorPanel.setBorder(BorderFactory.createMatteBorder(0, 0, 0, 1, Color.GRAY));
@@ -775,6 +862,20 @@ public class NormalRoomDistributionDialog extends JDialog {
             });
             excludedFloorPanel.add(excludedFloorField);
             rowPanel.add(excludedFloorPanel);
+
+            // ★★追加: 除外タイプボタン（このスタッフに通常清掃を割り振らない部屋タイプ。建物別。ECOは可）
+            JPanel excludedTypePanel = new JPanel(new BorderLayout());
+            excludedTypePanel.setBorder(BorderFactory.createMatteBorder(0, 0, 0, 1, Color.GRAY));
+            String excludedTypeText = staff.getExcludedRoomTypesText();
+            JButton excludedTypeButton = new JButton(excludedTypeText.isEmpty() ? "設定" : excludedTypeText);
+            excludedTypeButton.setFont(new Font("MS Gothic", Font.PLAIN, 11));
+            excludedTypeButton.setMargin(new Insets(1, 2, 1, 2));
+            excludedTypeButton.setToolTipText(excludedTypeText.isEmpty()
+                    ? "通常清掃を割り振らない部屋タイプを建物別に設定します。ECOは割り振られることがあります"
+                    : "除外タイプ: " + excludedTypeText + "（守れない場合は除外を緩めて割り振ります）");
+            excludedTypeButton.addActionListener(e -> openExcludedRoomTypeDialog(staff));
+            excludedTypePanel.add(excludedTypeButton, BorderLayout.CENTER);
+            rowPanel.add(excludedTypePanel);
 
             // ★★★本館ツイン統合: 「本館」合計スピナー（シングル等＋ツインの合計を1列で扱う）
             //   内部的には mainSingleAssignedRooms に合計を集約し、mainTwinAssignedRooms は常に0とする。
@@ -1016,10 +1117,18 @@ public class NormalRoomDistributionDialog extends JDialog {
         Set<Integer> tmpFloors = a.preferredFloors;
         a.preferredFloors = b.preferredFloors;
         b.preferredFloors = tmpFloors;
+        // ★★追加: 指定部屋の交換
+        Set<String> tmpSpecified = a.specifiedRooms;
+        a.specifiedRooms = b.specifiedRooms;
+        b.specifiedRooms = tmpSpecified;
         // ★★追加: 除外階の交換
         Set<Integer> tmpExcluded = a.excludedFloors;
         a.excludedFloors = b.excludedFloors;
         b.excludedFloors = tmpExcluded;
+        // ★★追加: 除外タイプの交換
+        Set<String> tmpExcludedTypes = a.excludedRoomTypes;
+        a.excludedRoomTypes = b.excludedRoomTypes;
+        b.excludedRoomTypes = tmpExcludedTypes;
         // リネン庫の交換
         boolean tmpLinen = a.isLinenClosetCleaning;
         a.isLinenClosetCleaning = b.isLinenClosetCleaning;
@@ -1049,7 +1158,7 @@ public class NormalRoomDistributionDialog extends JDialog {
         updateDataPanel();  // 再描画（サマリー更新・選択クリア含む）
     }
 
-    /** ★★追加: 交換後の換算値が上限（業者制限・故障者制限等）を超えるかチェックし、超える場合はoutに追記 */
+    /** ★★追加: 交換後の換算値が上限（業者制限・部屋数制限等）を超えるかチェックし、超える場合はoutに追記 */
     private void checkSwapUpperLimit(StaffDistribution staff, double newConv,
                                      Map<String, StaffConstraintInfo> staffInfo, List<String> out) {
         StaffConstraintInfo info = staffInfo.get(staff.staffName);
@@ -1326,6 +1435,384 @@ public class NormalRoomDistributionDialog extends JDialog {
         }
     }
 
+    /**
+     * ★★追加: 除外タイプの設定ダイアログを開く。
+     * 本館は部屋タイプ（S/D/T/FD）と禁煙/喫煙/電子タバコ、別館は部屋タイプ（S/D/T）をチェックで選択する。
+     * 別館は全室禁煙のため、禁煙/喫煙/電子タバコは本館のみ指定できる。
+     */
+    private void openExcludedRoomTypeDialog(StaffDistribution staff) {
+        JPanel panel = new JPanel(new BorderLayout(0, 8));
+        panel.add(new JLabel("<html>" + escapeHtml(staff.staffName)
+                + " さんに<b>割り振らない</b>部屋にチェックを入れてください。<br>"
+                + "別館は全室禁煙のため、禁煙・喫煙・電子タバコは本館のみ指定できます。<br>"
+                + "対象は通常清掃のみです（ECOは対象外）。<br>"
+                + "守れない場合は除外を緩めて割り振り、処理ログに警告を表示します。</html>"),
+                BorderLayout.NORTH);
+
+        int columns = EXCLUDABLE_ROOM_TYPES.length + 1;
+        JPanel grid = new JPanel(new GridLayout(3, columns, 8, 4));
+        Map<String, JCheckBox> boxes = new LinkedHashMap<>();
+        Object[][] rows = {
+                {"本館 タイプ", true, EXCLUDABLE_ROOM_TYPES},
+                {"本館 禁煙/喫煙", true, EXCLUDABLE_SMOKING_CLASSES},
+                {"別館 タイプ", false, EXCLUDABLE_ANNEX_ROOM_TYPES},
+        };
+        for (Object[] row : rows) {
+            boolean isMain = (Boolean) row[1];
+            String[] options = (String[]) row[2];
+            grid.add(new JLabel((String) row[0]));
+            for (String option : options) {
+                JCheckBox box = new JCheckBox(option, staff.isRoomTypeExcluded(isMain, option));
+                boxes.put(StaffDistribution.excludedTypeKey(isMain, option), box);
+                grid.add(box);
+            }
+            for (int i = options.length + 1; i < columns; i++) grid.add(new JLabel());
+        }
+        panel.add(grid, BorderLayout.CENTER);
+
+        int result = JOptionPane.showConfirmDialog(this, panel,
+                "除外タイプ設定 - " + staff.staffName,
+                JOptionPane.OK_CANCEL_OPTION, JOptionPane.PLAIN_MESSAGE);
+        if (result != JOptionPane.OK_OPTION) return;
+
+        Set<String> selected = new HashSet<>();
+        for (Map.Entry<String, JCheckBox> e : boxes.entrySet()) {
+            if (e.getValue().isSelected()) selected.add(e.getKey());
+        }
+        staff.excludedRoomTypes = selected;
+
+        // 別館ツインを除外した場合、このスタッフの別館ツインを他のスタッフへ付け替える
+        String moveMessage = null;
+        if (staff.isRoomTypeExcluded(false, "T") && staff.annexTwinAssignedRooms > 0) {
+            moveMessage = moveAnnexTwinsToOtherStaff(staff);
+        }
+
+        updateDataPanel();
+        if (moveMessage != null) {
+            JOptionPane.showMessageDialog(this, moveMessage,
+                    "除外タイプ設定", JOptionPane.INFORMATION_MESSAGE);
+        }
+    }
+
+    /**
+     * ★★追加: 別館ツインを除外したスタッフの別館ツインを、別館ツインを除外していない
+     * 他のスタッフのシングル等と1対1で付け替える（各スタッフの別館部屋数は変えない）。
+     * 受け手は別館ツインの少ないスタッフから順に選ぶ。付け替えきれない分は元のスタッフに残す。
+     * 戻り値は結果の説明文。
+     */
+    private String moveAnnexTwinsToOtherStaff(StaffDistribution staff) {
+        int toMove = staff.annexTwinAssignedRooms;
+        int moved = 0;
+        Map<String, Integer> receivedBy = new LinkedHashMap<>();
+
+        while (moved < toMove) {
+            StaffDistribution receiver = null;
+            for (StaffDistribution d : currentPattern.values()) {
+                if (d == staff) continue;
+                if (d.annexSingleAssignedRooms <= 0) continue;
+                if (d.isRoomTypeExcluded(false, "T")) continue;
+                if (receiver == null
+                        || d.annexTwinAssignedRooms < receiver.annexTwinAssignedRooms
+                        || (d.annexTwinAssignedRooms == receiver.annexTwinAssignedRooms
+                            && d.annexSingleAssignedRooms > receiver.annexSingleAssignedRooms)) {
+                    receiver = d;
+                }
+            }
+            if (receiver == null) break;
+
+            receiver.annexSingleAssignedRooms--;
+            receiver.annexTwinAssignedRooms++;
+            receiver.updateTotal();
+            staff.annexTwinAssignedRooms--;
+            staff.annexSingleAssignedRooms++;
+            receivedBy.merge(receiver.staffName, 1, Integer::sum);
+            moved++;
+        }
+        staff.updateTotal();
+
+        StringBuilder sb = new StringBuilder();
+        if (moved > 0) {
+            sb.append(staff.staffName).append(" さんの別館ツイン").append(moved)
+                    .append("室を別館シングル等に置き換え、次のスタッフへ付け替えました。\n");
+            for (Map.Entry<String, Integer> e : receivedBy.entrySet()) {
+                sb.append("  ").append(e.getKey()).append(": 別館ツイン +").append(e.getValue())
+                        .append("室（別館シングル等 -").append(e.getValue()).append("室）\n");
+            }
+        }
+        if (moved < toMove) {
+            sb.append("別館ツイン").append(toMove - moved)
+                    .append("室は付け替え先のスタッフがいないため、").append(staff.staffName)
+                    .append(" さんに残しています（除外を緩めます）。");
+        }
+        return sb.toString().trim();
+    }
+
+    /**
+     * ★★追加: 除外タイプのバリデーション。
+     * 除外タイプはソフト制約（守れない場合は緩めて割り振る）のため、エラーにはせず警告のみ。
+     */
+    /** 部屋番号の数字部分を整数にする（数字が無い場合は -1） */
+    private static int roomNumberValue(String roomNumber) {
+        if (roomNumber == null) return -1;
+        String digits = roomNumber.replaceAll("[^0-9]", "");
+        if (digits.isEmpty() || digits.length() > 9) return -1;
+        return Integer.parseInt(digits);
+    }
+
+    /** ★★追加: 指定部屋の候補（当日の通常清掃部屋・非ECO）から部屋番号で探す（無ければ null） */
+    private FileProcessor.Room findSpecifiableRoom(String roomNumber) {
+        int value = roomNumberValue(roomNumber);
+        if (value < 0) return null;
+        for (FileProcessor.Room room : specifiableRooms) {
+            if (roomNumberValue(room.roomNumber) == value) return room;
+        }
+        return null;
+    }
+
+    /**
+     * ★★追加: 指定部屋の選択ダイアログを開く。
+     * 当日の通常清掃部屋（非ECO）を階ごとに一覧表示し、このスタッフが必ず清掃する部屋をチェックで選ぶ。
+     * 他のスタッフが指定済みの部屋は選べない（スタッフ名を表示して無効化する）。
+     */
+    private void openSpecifiedRoomDialog(StaffDistribution staff) {
+        if (specifiableRooms.isEmpty()) {
+            JOptionPane.showMessageDialog(this,
+                    "部屋情報がまだ読み込まれていないため、指定部屋の設定を開けません。",
+                    "指定部屋設定", JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+
+        // 他のスタッフが指定済みの部屋（部屋番号 → スタッフ名）
+        Map<String, String> takenBy = new HashMap<>();
+        for (StaffDistribution d : currentPattern.values()) {
+            if (d == staff || d.specifiedRooms == null) continue;
+            for (String number : d.specifiedRooms) takenBy.put(number, d.staffName);
+        }
+
+        // 階ごと（本館→別館、階の小さい順）にまとめる
+        Map<Integer, List<FileProcessor.Room>> byFloor = new TreeMap<>();
+        for (FileProcessor.Room room : specifiableRooms) {
+            byFloor.computeIfAbsent(room.floor, k -> new ArrayList<>()).add(room);
+        }
+
+        Font font = new Font("MS Gothic", Font.PLAIN, 13);
+        Map<String, JCheckBox> boxes = new LinkedHashMap<>();
+        JLabel countLabel = new JLabel();
+        Runnable updateCount = () -> {
+            long n = boxes.values().stream().filter(JCheckBox::isSelected).count();
+            countLabel.setText("選択中: " + n + "室");
+        };
+
+        JPanel listPanel = new JPanel();
+        listPanel.setLayout(new BoxLayout(listPanel, BoxLayout.Y_AXIS));
+        for (Map.Entry<Integer, List<FileProcessor.Room>> en : byFloor.entrySet()) {
+            List<FileProcessor.Room> rooms = en.getValue();
+            rooms.sort(Comparator.comparingInt(r -> roomNumberValue(r.roomNumber)));
+            boolean isMain = !"別館".equals(rooms.get(0).building);
+            int actualFloor = (!isMain && en.getKey() > 20) ? en.getKey() - 20 : en.getKey();
+
+            JPanel floorRow = new JPanel(new BorderLayout(8, 0));
+            floorRow.setBorder(BorderFactory.createCompoundBorder(
+                    BorderFactory.createMatteBorder(0, 0, 1, 0, Color.LIGHT_GRAY),
+                    BorderFactory.createEmptyBorder(4, 4, 4, 4)));
+            JLabel floorLabel = new JLabel((isMain ? "本館" : "別館") + actualFloor + "F");
+            floorLabel.setFont(font.deriveFont(Font.BOLD));
+            floorLabel.setVerticalAlignment(JLabel.TOP);
+            floorLabel.setPreferredSize(new Dimension(80, 24));
+            floorRow.add(floorLabel, BorderLayout.WEST);
+
+            JPanel roomGrid = new JPanel(new GridLayout(0, 6, 6, 2));
+            for (FileProcessor.Room room : rooms) {
+                String type = room.rawRoomType != null && !room.rawRoomType.isEmpty()
+                        ? room.rawRoomType : room.roomType;
+                String status = "3".equals(room.roomStatus) ? "連泊"
+                        : ("2".equals(room.roomStatus) ? "アウト" : "");
+                String owner = takenBy.get(room.roomNumber);
+                String label = room.roomNumber + " " + type
+                        + (owner != null ? "（" + owner + "）" : (status.isEmpty() ? "" : " " + status));
+                JCheckBox box = new JCheckBox(label,
+                        owner == null && staff.specifiedRooms != null
+                                && staff.specifiedRooms.contains(room.roomNumber));
+                box.setFont(font);
+                if (owner != null) {
+                    box.setEnabled(false);
+                    box.setToolTipText(owner + " さんの指定部屋です");
+                } else {
+                    boxes.put(room.roomNumber, box);
+                    box.addActionListener(e -> updateCount.run());
+                }
+                roomGrid.add(box);
+            }
+            floorRow.add(roomGrid, BorderLayout.CENTER);
+            listPanel.add(floorRow);
+        }
+        updateCount.run();
+
+        JScrollPane scroll = new JScrollPane(listPanel);
+        scroll.getVerticalScrollBar().setUnitIncrement(16);
+        Dimension screen = Toolkit.getDefaultToolkit().getScreenSize();
+        scroll.setPreferredSize(new Dimension(
+                Math.min(980, screen.width - 120), Math.min(560, screen.height - 320)));
+
+        JButton clearButton = new JButton("すべて解除");
+        clearButton.addActionListener(e -> {
+            boxes.values().forEach(b -> b.setSelected(false));
+            updateCount.run();
+        });
+        JPanel bottom = new JPanel(new FlowLayout(FlowLayout.LEFT, 12, 0));
+        bottom.add(countLabel);
+        bottom.add(clearButton);
+
+        JPanel panel = new JPanel(new BorderLayout(0, 8));
+        panel.add(new JLabel("<html>" + escapeHtml(staff.staffName)
+                + " さんが<b>必ず清掃する</b>部屋にチェックを入れてください。<br>"
+                + "本日の通常清掃の部屋を表示しています（ECOは対象外）。"
+                + "他のスタッフの指定部屋は選べません。</html>"),
+                BorderLayout.NORTH);
+        panel.add(scroll, BorderLayout.CENTER);
+        panel.add(bottom, BorderLayout.SOUTH);
+
+        int result = JOptionPane.showConfirmDialog(this, panel,
+                "指定部屋設定 - " + staff.staffName,
+                JOptionPane.OK_CANCEL_OPTION, JOptionPane.PLAIN_MESSAGE);
+        if (result != JOptionPane.OK_OPTION) return;
+
+        Set<String> selected = new TreeSet<>();
+        for (Map.Entry<String, JCheckBox> e : boxes.entrySet()) {
+            if (e.getValue().isSelected()) selected.add(e.getKey());
+        }
+        staff.specifiedRooms = selected;
+        updateDataPanel();
+    }
+
+    /**
+     * ★★追加: 指定部屋（スタッフごとの「必ず清掃する部屋」）のバリデーション。
+     * ・当日の通常清掃対象に無い部屋番号 → エラー
+     * ・同じ部屋を複数のスタッフが指定 → エラー
+     * ・その建物（別館は区分）の割り振り数より指定部屋が多い → エラー（解なしになるため）
+     * ・除外階にある部屋 → エラー
+     * ・除外タイプにあたる部屋 → 警告（指定部屋を優先）
+     * ・手動割り当てでその階に割り当てが無い → 警告（手動割り当てが優先される）
+     */
+    private void validateSpecifiedRooms(List<String> errors, List<String> warnings) {
+        boolean manualUsed = manualLayout != null && !manualLayout.isEmpty();
+        Map<String, String> ownerByRoom = new HashMap<>();
+
+        for (StaffDistribution dist : currentPattern.values()) {
+            if (dist.specifiedRooms == null || dist.specifiedRooms.isEmpty()) continue;
+
+            // 候補の部屋情報が無い場合は部屋番号を確認できないため、重複チェックのみ行う
+            boolean roomsKnown = !specifiableRooms.isEmpty();
+            int mainCount = 0, annexSingleCount = 0, annexTwinCount = 0;
+
+            for (String roomNumber : dist.specifiedRooms) {
+                String other = ownerByRoom.putIfAbsent(roomNumber, dist.staffName);
+                if (other != null) {
+                    errors.add(String.format("指定部屋 %s が %s と %s の両方に入力されています",
+                            roomNumber, other, dist.staffName));
+                    continue;
+                }
+                if (!roomsKnown) continue;
+
+                FileProcessor.Room room = findSpecifiableRoom(roomNumber);
+                if (room == null) {
+                    errors.add(String.format(
+                            "%s: 指定部屋 %s は本日の通常清掃の対象にありません（ECO・清掃なしの部屋は指定できません）",
+                            dist.staffName, roomNumber));
+                    continue;
+                }
+
+                boolean isMain = !"別館".equals(room.building);
+                if (isMain) mainCount++;
+                else if ("T".equals(room.roomType)) annexTwinCount++;
+                else annexSingleCount++;
+
+                int actualFloor = (!isMain && room.floor > 20) ? room.floor - 20 : room.floor;
+                if (dist.excludedFloors != null && dist.excludedFloors.contains(actualFloor)) {
+                    errors.add(String.format("%s: 指定部屋 %s は除外階(%dF)にあります",
+                            dist.staffName, roomNumber, actualFloor));
+                }
+
+                boolean typeExcluded = dist.isRoomTypeExcluded(isMain, room.roomType)
+                        || (isMain && room.rawRoomType != null && dist.isRoomTypeExcluded(
+                                true, PendingRoomChangeStore.smokingClass(room.rawRoomType)));
+                if (typeExcluded) {
+                    warnings.add(String.format("%s: 指定部屋 %s は除外タイプにあたります（指定部屋を優先して割り振ります）",
+                            dist.staffName, roomNumber));
+                }
+
+                if (manualUsed) {
+                    ManualFloorAssignmentDialog.StaffManual sm = manualLayout.get(dist.staffName);
+                    boolean hasFloor = false;
+                    if (sm != null) {
+                        for (ManualFloorAssignmentDialog.FloorAssign fa : sm.rows) {
+                            if (fa.floorKey == room.floor && fa.singleCount + fa.twinCount > 0) {
+                                hasFloor = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!hasFloor) {
+                        warnings.add(String.format(
+                                "%s: 手動割り当てで指定部屋 %s の階に通常清掃が割り当てられていないため、この部屋は割り振られません（手動割り当てが優先されます）",
+                                dist.staffName, roomNumber));
+                    }
+                }
+            }
+
+            int mainRooms = dist.mainSingleAssignedRooms + dist.mainTwinAssignedRooms;
+            if (mainCount > mainRooms) {
+                errors.add(String.format("%s: 本館の指定部屋が%d室ありますが、本館の割り振りは%d室です",
+                        dist.staffName, mainCount, mainRooms));
+            }
+            if (annexSingleCount > dist.annexSingleAssignedRooms) {
+                errors.add(String.format("%s: 別館シングル等の指定部屋が%d室ありますが、別館Sの割り振りは%d室です",
+                        dist.staffName, annexSingleCount, dist.annexSingleAssignedRooms));
+            }
+            if (annexTwinCount > dist.annexTwinAssignedRooms) {
+                errors.add(String.format("%s: 別館ツインの指定部屋が%d室ありますが、別館Tの割り振りは%d室です",
+                        dist.staffName, annexTwinCount, dist.annexTwinAssignedRooms));
+            }
+        }
+    }
+
+    private void validateExcludedRoomTypes(List<String> warnings) {
+        for (StaffDistribution dist : currentPattern.values()) {
+            if (dist.excludedRoomTypes == null || dist.excludedRoomTypes.isEmpty()) continue;
+
+            if (dist.isRoomTypeExcluded(false, "T") && dist.annexTwinAssignedRooms > 0) {
+                warnings.add(String.format(
+                        "%s: 別館ツインが除外タイプですが、別館Tに%d室入力されています（入力を優先し、除外を緩めます）",
+                        dist.staffName, dist.annexTwinAssignedRooms));
+            }
+            if (dist.isRoomTypeExcluded(false, "S") && dist.isRoomTypeExcluded(false, "D")
+                    && dist.annexSingleAssignedRooms > 0) {
+                warnings.add(String.format(
+                        "%s: 別館のS・Dが両方とも除外タイプですが、別館Sに%d室入力されています（入力を優先し、除外を緩めます）",
+                        dist.staffName, dist.annexSingleAssignedRooms));
+            }
+            boolean allMainExcluded = true;
+            for (String type : EXCLUDABLE_ROOM_TYPES) {
+                if (!dist.isRoomTypeExcluded(true, type)) { allMainExcluded = false; break; }
+            }
+            boolean allSmokingExcluded = true;
+            for (String cls : EXCLUDABLE_SMOKING_CLASSES) {
+                if (!dist.isRoomTypeExcluded(true, cls)) { allSmokingExcluded = false; break; }
+            }
+            int mainRooms = dist.mainSingleAssignedRooms + dist.mainTwinAssignedRooms;
+            if (allMainExcluded && mainRooms > 0) {
+                warnings.add(String.format(
+                        "%s: 本館の全タイプが除外タイプですが、本館に%d室入力されています（入力を優先し、除外を緩めます）",
+                        dist.staffName, mainRooms));
+            }
+            if (allSmokingExcluded && mainRooms > 0) {
+                warnings.add(String.format(
+                        "%s: 本館の禁煙・喫煙・電子タバコがすべて除外タイプですが、本館に%d室入力されています（入力を優先し、除外を緩めます）",
+                        dist.staffName, mainRooms));
+            }
+        }
+    }
+
     /** ★★追加: 階別の手動割り当てダイアログを開く（「割り当て済み数」ウィンドウも同時に開く） */
     private void openManualAssignment() {
         ManualFloorAssignmentDialog mdlg = new ManualFloorAssignmentDialog(
@@ -1488,6 +1975,12 @@ public class NormalRoomDistributionDialog extends JDialog {
 
         // ★★追加: 除外階のバリデーション
         validateExcludedFloors(errors, warnings, availableAnnexFloorsActual);
+
+        // ★★追加: 除外タイプのバリデーション（守れない場合は緩めて割り振るため警告のみ）
+        validateExcludedRoomTypes(warnings);
+
+        // ★★追加: 指定部屋のバリデーション
+        validateSpecifiedRooms(errors, warnings);
 
         // ★★必須清掃: 必須部屋・フロアのバリデーション
         if (!requiredCleaningFloors.isEmpty() || !requiredCleaningRooms.isEmpty()) {
@@ -1787,7 +2280,7 @@ public class NormalRoomDistributionDialog extends JDialog {
         for (StaffDistribution d : copy.values()) {
             double conv = d.getConvertedTotal();
             boolean isVendor = !"制限なし".equals(d.constraintType)
-                    && !"故障者制限".equals(d.constraintType)
+                    && !"部屋数制限".equals(d.constraintType)
                     && !d.isBathCleaning && !d.isSuppliesOrder;
             if (isVendor) {
                 StaffConstraintInfo info = staffInfo.get(d.staffName);
@@ -1868,12 +2361,12 @@ public class NormalRoomDistributionDialog extends JDialog {
                 }
             } else if (!"制限なし".equals(info.constraintType)) {
                 constraintStaffNames.add(name);
-                int rooms = "故障者制限".equals(info.constraintType) ? info.maxRooms : info.minRooms;
+                int rooms = "部屋数制限".equals(info.constraintType) ? info.maxRooms : info.minRooms;
                 if ("本館のみ".equals(info.buildingAssignment)) {
                     constraintMainRooms += rooms;
                 } else if ("別館のみ".equals(info.buildingAssignment)) {
                     constraintAnnexRooms += rooms;
-                } else if ("故障者制限".equals(info.constraintType)) {
+                } else if ("部屋数制限".equals(info.constraintType)) {
                     // ★片建物限定: 故障者(両方)の建物はループ後に決定（ここでは加算を保留）
                     faultBothPending.add(name);
                 } else {
@@ -1905,7 +2398,7 @@ public class NormalRoomDistributionDialog extends JDialog {
                 faultBothBuilding.put(name, "別館のみ");
                 constraintAnnexRooms += rooms;
             }
-            System.out.println("Step 1: " + name + " (故障者制限・両方) → " +
+            System.out.println("Step 1: " + name + " (部屋数制限・両方) → " +
                     faultBothBuilding.get(name) + "にまとめて配属");
         }
 
@@ -1986,7 +2479,7 @@ public class NormalRoomDistributionDialog extends JDialog {
         // 制約スタッフ
         for (String name : constraintStaffNames) {
             StaffConstraintInfo info = staffInfo.get(name);
-            int rooms = "故障者制限".equals(info.constraintType) ? info.maxRooms : info.minRooms;
+            int rooms = "部屋数制限".equals(info.constraintType) ? info.maxRooms : info.minRooms;
             // ★片建物限定: 故障者(両方)はStep1で決定した建物へまとめて配属
             String forcedBldg = faultBothBuilding.get(name);
             if ("本館のみ".equals(info.buildingAssignment) || "本館のみ".equals(forcedBldg)) {
@@ -2210,7 +2703,7 @@ public class NormalRoomDistributionDialog extends JDialog {
                 bathStaff.add(name);
             } else if (info.isSuppliesOrder) {
                 if ("別館のみ".equals(bldg)) suppliesAnnex.add(name); else suppliesMain.add(name);
-            } else if ("故障者制限".equals(info.constraintType)) {
+            } else if ("部屋数制限".equals(info.constraintType)) {
                 if ("本館のみ".equals(bldg)) faultMain.add(name);
                 else if ("別館のみ".equals(bldg)) faultAnnex.add(name);
                 else faultBoth.add(name);   // 両方: ★片建物限定: 本館/別館のどちらにまとめるかをソルバーに委ねる（分割はしない）
@@ -2346,7 +2839,7 @@ public class NormalRoomDistributionDialog extends JDialog {
             model.addEquality(av.get(n),
                     LinearExpr.newBuilder().addTerm(annexPeg, 1).add(-suppliesReduction).build());
         }
-        // 故障者制限（本館）: 1 ≤ r ≤ min(maxRooms, mainTop), r ≥ min(maxRooms-2, mainTop)
+        // 部屋数制限（本館）: 1 ≤ r ≤ min(maxRooms, mainTop), r ≥ min(maxRooms-2, mainTop)
         List<IntVar> faultVars = new ArrayList<>(); // 条件②: 目的関数で設定値(max)へ引き上げる対象
         for (String n : faultMain) {
             int max = staffInfo.get(n).maxRooms;
@@ -2626,7 +3119,7 @@ public class NormalRoomDistributionDialog extends JDialog {
     /**
      * ★★修正: 建物の合計部屋数を端数調整するユーティリティ
      * 制約スタッフも制限範囲内で調整対象にする
-     * - 故障者制限: 設定値以下なら減らせる（増やすのは設定値まで）
+     * - 部屋数制限: 設定値以下なら減らせる（増やすのは設定値まで）
      * - 業者制限: minRooms〜maxRoomsの範囲内で増減可能
      * - 制限なし（非大浴場）: 自由に増減
      * - 大浴場: 調整対象外
@@ -2659,7 +3152,7 @@ public class NormalRoomDistributionDialog extends JDialog {
 
         if (adjustable.isEmpty()) return;
 
-        // 調整優先順位: まず制限なしスタッフ → 次に業者制限 → 最後に故障者制限
+        // 調整優先順位: まず制限なしスタッフ → 次に業者制限 → 最後に部屋数制限
         final boolean isExcess = excess > 0;
         adjustable.sort((a, b) -> {
             int priorityA = getAdjustPriority(a.constraintType);
@@ -2726,7 +3219,7 @@ public class NormalRoomDistributionDialog extends JDialog {
     private int getAdjustPriority(String constraintType) {
         if ("制限なし".equals(constraintType)) return 0;  // 最優先
         if ("業者制限".equals(constraintType)) return 1;   // 次点（範囲内で調整可能）
-        if ("故障者制限".equals(constraintType)) return 2;  // 最後（上限以下でのみ調整可能）
+        if ("部屋数制限".equals(constraintType)) return 2;  // 最後（上限以下でのみ調整可能）
         return 3;
     }
 
@@ -2737,8 +3230,8 @@ public class NormalRoomDistributionDialog extends JDialog {
         if ("制限なし".equals(info.constraintType)) {
             return true; // 制限なしは自由
         }
-        if ("故障者制限".equals(info.constraintType)) {
-            // 故障者制限: 設定値以下なので、さらに減らせる（最低1室は残す）
+        if ("部屋数制限".equals(info.constraintType)) {
+            // 部屋数制限: 設定値以下なので、さらに減らせる（最低1室は残す）
             return currentRooms > 1;
         }
         if ("業者制限".equals(info.constraintType)) {
@@ -2755,8 +3248,8 @@ public class NormalRoomDistributionDialog extends JDialog {
         if ("制限なし".equals(info.constraintType)) {
             return true; // 制限なしは自由
         }
-        if ("故障者制限".equals(info.constraintType)) {
-            // 故障者制限: maxRooms（設定値）まで増やせる
+        if ("部屋数制限".equals(info.constraintType)) {
+            // 部屋数制限: maxRooms（設定値）まで増やせる
             return currentRooms < info.maxRooms;
         }
         if ("業者制限".equals(info.constraintType)) {
@@ -2812,8 +3305,14 @@ public class NormalRoomDistributionDialog extends JDialog {
         pattern.values().forEach(d -> {
                     String floorInfo = (d.preferredFloors != null && !d.preferredFloors.isEmpty())
                             ? " 指定階=" + d.getPreferredFloorsText() : "";
+                    if (d.specifiedRooms != null && !d.specifiedRooms.isEmpty()) {
+                        floorInfo += " 指定部屋=" + d.getSpecifiedRoomsText();
+                    }
                     if (d.excludedFloors != null && !d.excludedFloors.isEmpty()) {
                         floorInfo += " 除外階=" + d.getExcludedFloorsText();
+                    }
+                    if (d.excludedRoomTypes != null && !d.excludedRoomTypes.isEmpty()) {
+                        floorInfo += " 除外タイプ=" + d.getExcludedRoomTypesText();
                     }
                     String linenInfo = d.isLinenClosetCleaning
                             ? " リネン庫=" + d.linenClosetFloorCount + "階" : "";
@@ -2946,7 +3445,7 @@ public class NormalRoomDistributionDialog extends JDialog {
         for (StaffDistribution d : pattern.values()) {
             double conv = d.getConvertedTotal();
             boolean isVendor = !"制限なし".equals(d.constraintType)
-                    && !"故障者制限".equals(d.constraintType)
+                    && !"部屋数制限".equals(d.constraintType)
                     && !d.isBathCleaning && !d.isSuppliesOrder;
             if (isVendor) {
                 StaffConstraintInfo info = staffInfo.get(d.staffName);
@@ -3124,6 +3623,18 @@ public class NormalRoomDistributionDialog extends JDialog {
             }
             requiredCleaningRooms.retainAll(validRooms);
             requiredCleaningFloors.retainAll(validFloors);
+        }
+    }
+
+    /**
+     * ★★追加: 指定部屋の候補（当日の通常清掃部屋・非ECO）を設定する。
+     */
+    public void setSpecifiableRooms(List<FileProcessor.Room> rooms) {
+        this.specifiableRooms = new ArrayList<>();
+        if (rooms != null) {
+            for (FileProcessor.Room room : rooms) {
+                if (!room.isEcoClean) this.specifiableRooms.add(room);
+            }
         }
     }
 

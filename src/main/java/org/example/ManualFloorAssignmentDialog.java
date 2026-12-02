@@ -683,8 +683,8 @@ public class ManualFloorAssignmentDialog extends JDialog {
         if (s2 == null) return -1;
         if (s1.isBathCleaning != s2.isBathCleaning) return s1.isBathCleaning ? -1 : 1;
         if (s1.isSuppliesOrder != s2.isSuppliesOrder) return s1.isSuppliesOrder ? -1 : 1;
-        boolean b1 = "故障者制限".equals(s1.constraintType);
-        boolean b2 = "故障者制限".equals(s2.constraintType);
+        boolean b1 = "部屋数制限".equals(s1.constraintType);
+        boolean b2 = "部屋数制限".equals(s2.constraintType);
         if (b1 != b2) return b1 ? -1 : 1;
         int p1 = buildingPriority(s1), p2 = buildingPriority(s2);
         if (p1 != p2) return Integer.compare(p1, p2);

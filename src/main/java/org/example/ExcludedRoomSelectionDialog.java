@@ -134,7 +134,7 @@ public class ExcludedRoomSelectionDialog extends JDialog {
 
                     AssignedRoomInfo roomInfo = new AssignedRoomInfo(
                             room.roomNumber,
-                            room.roomType,
+                            AssignmentEditorGUI.detailedType(room),
                             staffName,
                             floor,
                             room.building,

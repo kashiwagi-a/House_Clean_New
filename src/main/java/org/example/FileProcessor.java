@@ -315,6 +315,8 @@ public class FileProcessor {
 
                 // ★重要: 清掃状態は7列目（インデックス6）
                 String roomStatus = parts.length > 6 ? parts[6].trim() : "";
+                // ★部屋番号変更: 未チェックイン設定の部屋番号変更（変更元=未販売／変更先=未チェックイン）を反映
+                roomStatus = PendingRoomChangeStore.effectiveStatus(roomNumber, roomStatus);
 
                 // ★追加: 未チェックイン部屋（状態1）に対してダイアログ設定を上書き適用
                 // （有効な上書きはチェックアウト「2」/連泊「3」のみ。それ以外は未設定扱い＝清掃対象外）

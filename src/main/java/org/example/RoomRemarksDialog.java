@@ -33,6 +33,8 @@ public class RoomRemarksDialog extends JDialog {
     private JCheckBox remarkOnlyCheckBox;
     private final List<RoomInfo> rooms = new ArrayList<>();
     private boolean dialogResult = false;
+    // 「故障部屋・ウォークイン清掃設定」で清掃対象に追加済みの部屋番号（未販売でも一覧に残す）
+    private final java.util.Set<String> cleaningAddedRooms = new java.util.HashSet<>();
 
     /**
      * 備考入力対象の部屋情報
@@ -52,7 +54,18 @@ public class RoomRemarksDialog extends JDialog {
     }
 
     public RoomRemarksDialog(JFrame parent, File roomDataFile) {
+        this(parent, roomDataFile, null);
+    }
+
+    /**
+     * @param cleaningAddedRooms 「故障部屋・ウォークイン清掃設定」で清掃対象に追加済みの部屋番号。
+     *                           未販売の部屋でも、ここに含まれていれば一覧に表示する。
+     */
+    public RoomRemarksDialog(JFrame parent, File roomDataFile, java.util.Set<String> cleaningAddedRooms) {
         super(parent, "備考設定", true);
+        if (cleaningAddedRooms != null) {
+            this.cleaningAddedRooms.addAll(cleaningAddedRooms);
+        }
 
         loadRoomData(roomDataFile);
         // レイトアウト設定済みの部屋は「〇〇以降清掃」が入った状態で表示する
@@ -63,7 +76,7 @@ public class RoomRemarksDialog extends JDialog {
     }
 
     /**
-     * CSVから全部屋を読み込む（清掃対象かどうかは問わない。故障部屋・未販売も備考を入れられる）
+     * CSVから部屋を読み込む（清掃対象かどうかは問わない。故障部屋も備考を入れられる。未販売の部屋は除外）
      */
     private void loadRoomData(File file) {
         if (file == null) {
@@ -86,6 +99,8 @@ public class RoomRemarksDialog extends JDialog {
                 String roomTypeCode = parts[2].trim();
                 String brokenStatus = parts[5].trim();
                 String roomStatus   = parts[6].trim();
+                // ★部屋番号変更: 未チェックイン設定の部屋番号変更（変更元=未販売／変更先=未チェックイン）を反映
+                roomStatus = PendingRoomChangeStore.effectiveStatus(roomNumber, roomStatus);
 
                 // 見出し行などを除くため、数字を含む部屋番号のみ対象とする
                 if (roomNumber.isEmpty() || !roomNumber.matches(".*\\d.*")) continue;
@@ -95,14 +110,28 @@ public class RoomRemarksDialog extends JDialog {
                     roomStatus = pendingOverrides.get(roomNumber);
                 }
 
+                // 未販売（状態0）の部屋は備考設定の対象外
+                // （故障部屋は故障優先で残す。清掃対象に追加済みのウォークイン部屋も残す）
+                boolean unsoldOnly = "0".equals(roomStatus) && !"1".equals(brokenStatus);
+                boolean addedForCleaning = cleaningAddedRooms.contains(roomNumber);
+                if (unsoldOnly && !addedForCleaning) {
+                    byRoomNumber.remove(roomNumber);
+                    continue;
+                }
+
                 String statusDisplay = getStatusDisplay(roomStatus);
                 if ("1".equals(brokenStatus)) {
                     statusDisplay = statusDisplay.isEmpty() ? "故障" : "故障／" + statusDisplay;
                 }
+                if (unsoldOnly) {
+                    statusDisplay = "ウォークイン";
+                } else if (addedForCleaning && "1".equals(brokenStatus)) {
+                    statusDisplay += "（清掃対象）";
+                }
 
                 byRoomNumber.put(roomNumber, new RoomInfo(
                         roomNumber,
-                        determineRoomType(roomTypeCode),
+                        roomTypeCode, // CSVの詳細コード（NS, ND, ANS など）をそのまま表示
                         isAnnexRoom(roomNumber) ? "別館" : "本館",
                         statusDisplay));
             }
@@ -298,17 +327,6 @@ public class RoomRemarksDialog extends JDialog {
         } catch (NumberFormatException ex) {
             return Integer.MAX_VALUE;
         }
-    }
-
-    // ユーティリティメソッド（LateOutRoomSelectionDialogと同じ判定）
-    private String determineRoomType(String code) {
-        if (code.equals("S") || code.equals("NS") || code.equals("ANS")
-                || code.equals("ABF") || code.equals("AKS")) return "S";
-        if (code.equals("D") || code.equals("ND") || code.equals("AND")) return "D";
-        if (code.equals("T") || code.equals("NT") || code.equals("ANT")
-                || code.equals("ADT")) return "T";
-        if (code.equals("FD") || code.equals("NFD")) return "FD";
-        return code;
     }
 
     private boolean isAnnexRoom(String roomNumber) {
